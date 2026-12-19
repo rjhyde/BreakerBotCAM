@@ -258,6 +258,10 @@ class FRCPostProcessor:
         self.machine_name = config.machine_name  # Machine name
         self.machine_controller = config.machine_controller  # Controller type
         self.machine_coolant = config.machine_coolant  # Coolant type
+        # Optional tool number for "T<n> M6" + "G43 H<n>" at program start. None (default)
+        # emits neither. Set by the caller from the machine's tool library (see
+        # TeamConfig.get_tools), never guessed here, so it always matches tool_diameter.
+        self.tool_number = None
 
         # Helix entry radius multiplier (applied to tool diameter)
         # Overridden by material presets
@@ -1695,6 +1699,21 @@ class FRCPostProcessor:
             'G90  ; Absolute positioning',
         ]
 
+    def _tool_change_gcode(self) -> List[str]:
+        """Tool change + tool length compensation, ONLY when a tool number is configured.
+
+        Must come after _modal_setup_gcode (which cancels length comp with G49) and before
+        the first Z move, so the controller applies the measured tool length to every Z in
+        the program. Returns [] otherwise: GRBL and Carbide Motion reject M6, so the
+        default output stays portable."""
+        if not self.tool_number:
+            return []
+        n = self.tool_number
+        return [
+            f'T{n} M6  ; Tool change to tool {n}',
+            f'G43 H{n}  ; Tool length compensation from tool table entry {n}',
+        ]
+
     def _safe_z(self) -> float:
         """Work-coordinate (G54) safe retract height above Z=0 (sacrifice board). Uses the
         configured machine ceiling when set, but never below the material + clearance so a
@@ -1885,6 +1904,7 @@ class FRCPostProcessor:
             gcode.append("G20  ; Inches")
         else:
             gcode.append("G21  ; Millimeters")
+        gcode.extend(self._tool_change_gcode())
 
         gcode.append("")
 
@@ -4804,6 +4824,7 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._tool_change_gcode())
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -5004,6 +5025,7 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._tool_change_gcode())
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -5815,6 +5837,9 @@ def main():
                        help='How far to cut into sacrifice board in inches (default: 0.02")')
     parser.add_argument('--units', choices=['inch', 'mm'], default='inch',
                        help='Units (default: inch)')
+    parser.add_argument('--tool-number', type=int, default=None,
+                       help='Tool-table number: start the program with T<n> M6 and G43 H<n> '
+                            '(tool change + length comp). Omit for GRBL/Carbide controllers.')
     parser.add_argument('--tab-spacing', type=float, default=6.0,
                        help='Desired spacing between tabs in inches (default: 6.0, minimum 3 tabs)')
     parser.add_argument('--origin-corner', default='bottom-left',
@@ -5844,6 +5869,7 @@ def main():
 
         pp = FRCPostProcessor(args.thickness, args.tool_diameter)
         pp.apply_material_preset('aluminum')  # Tube facing is always aluminum
+        pp.tool_number = args.tool_number
 
         # Call API to generate G-code
         base_name = os.path.splitext(os.path.basename(args.output_gcode))[0]
@@ -5892,6 +5918,7 @@ def main():
         pp.apply_material_preset(args.material)
         if args.user:
             pp.user_name = args.user
+        pp.tool_number = args.tool_number
         if args.spindle_speed != 18000:
             pp.spindle_speed = args.spindle_speed
         if args.feed_rate is not None:
@@ -5969,6 +5996,7 @@ def main():
 
         # Standard mode specific parameters
         pp.tab_spacing = args.tab_spacing
+        pp.tool_number = args.tool_number
         pp.sacrifice_board_depth = args.sacrifice_depth
         pp.cut_depth = -pp.sacrifice_board_depth
 

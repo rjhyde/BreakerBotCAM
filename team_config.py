@@ -9,7 +9,7 @@ is missing or incomplete.
 import copy
 import re
 import yaml
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 
 # =============================================================================
@@ -645,10 +645,104 @@ class TeamConfig:
                 return value
         return TEAM_6238_DEFAULTS['machining']['default_tool']['diameter']
 
+    # ------------------------------------------------------------------------
+    # Tool library (optional, per machine). Lets a machine with a tool table or an
+    # automatic tool changer (e.g. Tormach PathPilot) get "T<n> M6" + "G43 H<n>" at the
+    # start of every program. Without a `tools:` list nothing changes: the UI keeps its
+    # free-text diameter box and no T/M6/G43 is emitted (GRBL/Carbide reject M6).
+    # ------------------------------------------------------------------------
+
+    MAX_TOOL_NUMBER = 9999
+    MAX_TOOL_DIAMETER_IN = 2.0
+
+    @staticmethod
+    def _parse_tool_number(value) -> Optional[int]:
+        """A tool number as a whole number 1..MAX_TOOL_NUMBER, or None if it isn't one."""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not number.is_integer() or not (1 <= number <= TeamConfig.MAX_TOOL_NUMBER):
+            return None
+        return int(number)
+
+    def get_tools(self, machine_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The machine's tool library as a list of
+        {'number': int, 'name': str, 'diameter': float inches, 'diameter_text': str},
+        in config order. Entries with a bad number or diameter, and repeats of a number
+        already listed, are skipped so one typo can't take the whole list down."""
+        # Same two places default_tool lives: the machine entry's top level (v2 docs and
+        # template) or nested under `machining` (the single-machine v1 template).
+        machine_config = self.get_machine_config(machine_id)
+        raw = machine_config.get('tools')
+        if raw is None:
+            raw = (machine_config.get('machining') or {}).get('tools')
+        if not isinstance(raw, list):
+            return []
+        tools, seen = [], set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            number = self._parse_tool_number(entry.get('number'))
+            raw_dia = entry.get('diameter')
+            diameter = parse_length(raw_dia)
+            if (number is None or number in seen or diameter is None
+                    or not (0 < diameter <= self.MAX_TOOL_DIAMETER_IN)):
+                continue
+            seen.add(number)
+            text = raw_dia if isinstance(raw_dia, str) else f'{raw_dia}"'
+            name = entry.get('name')
+            tools.append({
+                'number': number,
+                'name': str(name) if name else f'T{number}',
+                'diameter': diameter,
+                'diameter_text': text,
+            })
+        return tools
+
+    def get_tool(self, number, machine_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The library entry with this tool number, or None."""
+        wanted = self._parse_tool_number(number)
+        if wanted is None:
+            return None
+        for tool in self.get_tools(machine_id):
+            if tool['number'] == wanted:
+                return tool
+        return None
+
+    def default_library_tool(self, machine_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The tool the picker starts on: default_tool.tool_number if it is in the library,
+        else the first tool listed. None when the machine has no tool library."""
+        tools = self.get_tools(machine_id)
+        if not tools:
+            return None
+        machine_config = self.get_machine_config(machine_id)
+        for path in (('default_tool', 'tool_number'), ('machining', 'default_tool', 'tool_number')):
+            value = machine_config
+            for key in path:
+                value = value.get(key) if isinstance(value, dict) else None
+                if value is None:
+                    break
+            tool = self.get_tool(value, machine_id) if value is not None else None
+            if tool:
+                return tool
+        return tools[0]
+
+    @property
+    def default_tool_number(self) -> Optional[int]:
+        """Number of the default library tool, or None when there is no tool library."""
+        tool = self.default_library_tool()
+        return tool['number'] if tool else None
+
     @property
     def default_tool_diameter(self) -> float:
         """Default tool diameter in inches - used as UI default. Accepts a unit string
         (e.g. "4mm") or a number; falls back to 4mm if missing or unparseable."""
+        tool = self.default_library_tool()
+        if tool:
+            return tool['diameter']
         parsed = parse_length(self._raw_default_tool_diameter())
         return parsed if parsed and parsed > 0 else DEFAULT_TOOL_DIAMETER_IN
 
@@ -656,6 +750,9 @@ class TeamConfig:
     def default_tool_diameter_text(self) -> str:
         """Default tool diameter as the raw display text (e.g. "4mm"), so the UI can show
         it verbatim instead of a translated inch value. Bare numbers get an inch mark."""
+        tool = self.default_library_tool()
+        if tool:
+            return tool['diameter_text']
         raw = self._raw_default_tool_diameter()
         return raw if isinstance(raw, str) else f'{raw}"'
 
@@ -823,6 +920,10 @@ class TeamConfig:
         # UI to show verbatim (e.g. "4mm"). Falls back to 4mm via TEAM_6238_DEFAULTS.
         raw_tool = self._raw_default_tool_diameter(machine_id)
         tool_in = parse_length(raw_tool)
+        # A tool library's default tool overrides the bare default_tool.diameter.
+        library_default = self.default_library_tool(machine_id)
+        if library_default:
+            raw_tool, tool_in = library_default['diameter_text'], library_default['diameter']
         return {
             'team_number': self.team_number,
             'team_name': self.team_name,
@@ -836,6 +937,8 @@ class TeamConfig:
                 get_machine_setting('integrations', 'google_drive', 'folder_id')),
             'default_tool_diameter': tool_in if (tool_in and tool_in > 0) else DEFAULT_TOOL_DIAMETER_IN,
             'default_tool_diameter_text': raw_tool if isinstance(raw_tool, str) else f'{raw_tool}"',
+            'tools': self.get_tools(machine_id),
+            'default_tool_number': library_default['number'] if library_default else None,
         }
 
     @classmethod
@@ -970,6 +1073,21 @@ machining:
   # Tool parameters (defaults - can be overridden per job)
   default_tool:
     diameter: "4mm"                 # e.g. "4mm", "1/8", or a plain number in inches (0.157)
+    # tool_number: 1                # OPTIONAL: which entry of `tools:` the picker starts on
+
+  # OPTIONAL tool library. List it on a machine with a tool table or an automatic tool
+  # changer (Tormach PathPilot, LinuxCNC, Mach). The setup screen then shows a tool picker
+  # instead of a diameter box, and every program starts with "T<n> M6" and "G43 H<n>",
+  # so the controller loads that tool and applies its measured length before the first
+  # Z move. Measure each tool's length in the controller's tool table first. OMIT this
+  # list on GRBL/Carbide Motion, which reject M6.
+  # tools:
+  #   - number: 1
+  #     name: "1/4 in 2-flute upcut"
+  #     diameter: "1/4"
+  #   - number: 2
+  #     name: "4mm single flute"
+  #     diameter: "4mm"
     # Note: This sets the default in the UI, but user can override for each job
 
 # =============================================================================

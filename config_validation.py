@@ -57,6 +57,7 @@ NUMERIC_BOUNDS = {
     'detection_tolerance': (0.0, 1.0),         # inches
     'min_millable_multiplier': (0.1, 100.0),
     'number': (0.0, 1000000.0),                # team number
+    'tool_number': (1.0, 9999.0),              # tool-table number for T/M6/G43 H
 }
 
 # Length values may legitimately be negative (park Z, tube-facing tool edges), so only the

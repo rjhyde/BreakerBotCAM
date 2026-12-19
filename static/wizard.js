@@ -25,6 +25,9 @@
     material: 'plywood',
     tool_diameter: parseFloat(CFG.defaultTool) || 0.157,
     tool_diameter_text: CFG.defaultToolText || '4mm',  // user's raw input, shown verbatim (e.g. "4mm")
+    // Tool-library number (machines with a `tools:` list in their config). When set, the
+    // diameter comes from that tool and the program starts with T<n> M6 + G43 H<n>.
+    tool_number: null,
     thickness: 0.25,
     thickness_text: '0.25"',
     tab_spacing: 6.0,
@@ -311,7 +314,7 @@
       chips.push(msel && msel.options[msel.selectedIndex] ? msel.options[msel.selectedIndex].text : state.material);
       chips.push(state.mode === '2.5d' ? '2.5D · thickness from CAD' : (state.thickness_text + ' thick'));
     }
-    chips.push('⌀ ' + state.tool_diameter_text + ' tool');
+    chips.push((state.tool_number != null ? 'T' + state.tool_number + ' ' : '') + '⌀ ' + state.tool_diameter_text + ' tool');
     if (state.mode === 'tubing') {
       chips.push(state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'));
     } else {
@@ -452,6 +455,9 @@
     bindLengthField($('#f-tool'),
       function () { return state.tool_diameter_text; },
       function (inches, text) { state.tool_diameter = inches; state.tool_diameter_text = text; });
+    var toolSel = $('#f-tool-select');
+    if (toolSel) toolSel.addEventListener('change', function () { pickLibraryTool(parseInt(this.value, 10)); });
+    applyToolLibrary((CFG.machines || {})[state.machine_id || CFG.currentMachineId], null);
     bindLengthField($('#f-thickness'),
       function () { return state.thickness_text; },
       function (inches, text) { state.thickness = inches; state.thickness_text = text; });
@@ -468,6 +474,47 @@
   // from the per-machine data the server embedded (CFG.machines) so the Layout bounds,
   // tool default, and Material dropdown reflect the SELECTED machine, not the default.
   // Also persists the choice to the session so a reload keeps it.
+  // Tool library: a machine whose config lists `tools:` gets a tool picker in place of the
+  // free-text diameter box. The picked tool sets the diameter and is sent as tool_number,
+  // so the server emits T<n> M6 + G43 H<n>. Machines without a list keep the text box and
+  // send no tool number (portable output, no M6).
+  function applyToolLibrary(info, keepNumber) {
+    var tools = (info && info.tools) || [];
+    var selField = $('#tool-select-field'), textField = $('#tool-text-field'), sel = $('#f-tool-select');
+    if (!sel || !selField || !textField) return false;
+    if (!tools.length) {
+      selField.hidden = true; textField.hidden = false;
+      state.tool_number = null;
+      return false;
+    }
+    sel.innerHTML = '';
+    tools.forEach(function (t) {
+      var o = document.createElement('option');
+      o.value = String(t.number);
+      o.textContent = 'T' + t.number + ' - ' + t.name + ' (' + t.diameter_text + ')';
+      sel.appendChild(o);
+    });
+    var want = tools.some(function (t) { return t.number === keepNumber; }) ? keepNumber
+      : (info.default_tool_number != null ? info.default_tool_number : tools[0].number);
+    selField.hidden = false; textField.hidden = true;
+    pickLibraryTool(want, tools);
+    return true;
+  }
+
+  function pickLibraryTool(number, tools) {
+    tools = tools || ((CFG.machines || {})[state.machine_id || CFG.currentMachineId] || {}).tools || [];
+    var t = tools.filter(function (x) { return x.number === number; })[0] || tools[0];
+    if (!t) return;
+    state.tool_number = t.number;
+    state.tool_diameter = t.diameter;
+    state.tool_diameter_text = t.diameter_text;
+    var sel = $('#f-tool-select');
+    if (sel) sel.value = String(t.number);
+    if (state.step === 'layout') { updateLayoutInfo(); drawLayout(); }
+    updateSummary();
+    dbg('tool', { number: t.number, diameter: t.diameter });
+  }
+
   function selectMachine(mid) {
     var oldInfo = (CFG.machines || {})[state.machine_id];
     state.machine_id = mid;
@@ -477,8 +524,16 @@
       rebuildMaterialOptions(info.materials);
       // Follow the new machine's default tool ONLY if the field still holds the previous
       // machine's default (i.e. the user hasn't typed a custom value) — never clobber input.
+      var hadLibrary = state.tool_number != null;
       var toolInput = $('#f-tool');
-      if (toolInput && info.tool_text && oldInfo && state.tool_diameter_text === oldInfo.tool_text) {
+      if (applyToolLibrary(info, state.tool_number)) {
+        // Tool picker now drives the diameter.
+      } else if (hadLibrary && toolInput && info.tool_text) {
+        // Leaving a tool-library machine: the text box shows this machine's default.
+        toolInput.value = info.tool_text;
+        state.tool_diameter_text = info.tool_text;
+        state.tool_diameter = info.tool || parseLength(info.tool_text) || state.tool_diameter;
+      } else if (toolInput && info.tool_text && oldInfo && state.tool_diameter_text === oldInfo.tool_text) {
         toolInput.value = info.tool_text;
         state.tool_diameter_text = info.tool_text;
         state.tool_diameter = info.tool || parseLength(info.tool_text) || state.tool_diameter;
@@ -1289,6 +1344,7 @@
     fd.append('material', 'aluminum_tube');
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
+    if (state.tool_number != null) fd.append('tool_number', state.tool_number);
     fd.append('thickness', state.thickness);       // tube wall thickness
     // Both faces share one orientation on the jig; the backend applies this single
     // rotation to every face. Tube rotation is hard-snapped to 90 deg in the Layout step.
@@ -1326,6 +1382,7 @@
     var bb = combinedBBox() || { minX: 0, minY: 0, w: 0, h: 0 };
     var job = {
       material: state.material, tool_diameter: state.tool_diameter, machine_id: state.machine_id,
+      tool_number: state.tool_number,
       thickness: state.thickness, tab_spacing: state.tab_spacing,
       stock: { width: bb.w, height: bb.h },
       name: jobFilename(), parts: [],
@@ -1361,6 +1418,7 @@
     fd.append('material', state.material);
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
+    if (state.tool_number != null) fd.append('tool_number', state.tool_number);
     fd.append('thickness', state.thickness);
     fd.append('origin_corner', 'bottom-left');
     fd.append('rotation', Math.round(p.rotation) % 360);
