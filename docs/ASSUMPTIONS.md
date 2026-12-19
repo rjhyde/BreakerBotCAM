@@ -26,12 +26,17 @@ in, so `G53 G0 Z...` must stay on one line. That line is only emitted when
 `park_position` is configured (see below) - a controller that rejects multi-G-word blocks
 would likely reject it too, so leave `park_position` unset on such machines.
 
-Three features are **opt-in via config** and, if enabled, add codes or assumptions that not
+Four features are **opt-in via config** and, if enabled, add codes or assumptions that not
 every controller supports:
 
 * **`park_position`** (machine-coordinate park) → emits `G53` machine moves. Leave it out
   for controllers that don't support `G53` (e.g. GRBL behaves unexpectedly). This is
   the ONLY thing that puts `G53` in the output.
+* **`tools:`** (per-machine tool library) → each program starts with `T<n> M6` and
+  `G43 H<n>` right after the modal block (whose `G49` would otherwise cancel length comp)
+  and before the spindle start and first Z move. Assumes the controller has a tool table
+  with that tool's length measured (Tormach PathPilot, LinuxCNC, Mach). Leave it out on
+  GRBL/Carbide Motion, which reject `M6`.
 * **`machine.coolant`** (`Air`/`Mist`/`Flood`) → emits `M7`/`M8`/`M9`. Leave it out (or set
   `None`) on controllers without coolant M-codes (stock GRBL rejects `M7` unless compiled
   with it).
