@@ -169,6 +169,7 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 /* The explicit display above beats the UA [hidden] rule, so hiding a .radio via
    the hidden attribute needs this (e.g. 2.5D mode is hidden in upload mode). */
 .radio[hidden] { display: none; }
+.field[hidden] { display: none; }
 
 .hint { color: var(--muted); font-size: 12px; }
 

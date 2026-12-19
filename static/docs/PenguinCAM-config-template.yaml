@@ -65,6 +65,20 @@ machines:
     # Default tooling for this machine
     default_tool:
       diameter: 0.157                   # 4mm end mill (inches)
+      # tool_number: 1                  # OPTIONAL: which `tools:` entry the picker starts on
+
+    # OPTIONAL tool library, for a machine with a tool table or an automatic tool changer
+    # (Tormach PathPilot, Mach, LinuxCNC). The setup screen shows a tool picker instead of a
+    # diameter box, and each program starts with "T<n> M6" + "G43 H<n>" so the controller
+    # loads the tool and applies its measured length before the first Z move. Measure each
+    # tool's length in the controller first. OMIT on GRBL/Carbide Motion (they reject M6).
+    # tools:
+    #   - number: 1
+    #     name: "1/4 in 2-flute upcut"
+    #     diameter: "1/4"
+    #   - number: 2
+    #     name: "4mm single flute"
+    #     diameter: "4mm"
 
     # General machining preferences
     machining:
