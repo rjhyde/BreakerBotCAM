@@ -61,6 +61,34 @@ TAB_HEIGHT_MAX_FRACTION = 2.0 / 3.0
 # so the cut between two tabs is never shorter than a tab itself.
 TAB_WIDTH_MAX_PITCH_FRACTION = 0.5
 
+# Length-of-cut (LOC) limits, in inches. Every tool is assumed to have at least
+# ASSUMED_MIN_LOC of flute. Stock thicker than that is refused: the shank would rub or hit
+# the top of the cut, and more passes don't help because the last one is still full depth.
+# Above LOC_CHECK_DEPTH the job runs, with a note telling the operator to check the tool.
+ASSUMED_MIN_LOC = 0.5
+LOC_CHECK_DEPTH = 0.375
+# CAD-derived thicknesses carry float noise (0.5650003"), so stock drawn at exactly a limit
+# must not trip it.
+LOC_TOLERANCE = 0.001
+
+
+def check_length_of_cut(depth: float, what: str = 'Stock thickness') -> tuple[Optional[str], Optional[str]]:
+    """Compare a stock thickness (inches) with the LOC limits above.
+
+    `depth` is the material the flutes must span. The small overcut below it (spoilboard,
+    tube half-height margin) is deliberately not counted, so 0.5" stock is allowed.
+
+    Returns (error, warning); at most one is set.
+    """
+    if depth > ASSUMED_MIN_LOC + LOC_TOLERANCE:
+        return (f'{what} is {depth:.3f}", over the {ASSUMED_MIN_LOC:g}" limit. Tools '
+                f'are only assumed to have {ASSUMED_MIN_LOC:g}" length of cut, LOC, so no '
+                f'G-code was generated.'), None
+    if depth > LOC_CHECK_DEPTH + LOC_TOLERANCE:
+        return None, (f'{what} is {depth:.3f}". Before running, check your tool length of '
+                      f'cut, LOC, to confirm it can cut the full depth.')
+    return None, None
+
 
 # Material presets based on team 6238 feeds/speeds document
 MATERIAL_PRESETS = {
@@ -270,6 +298,8 @@ class FRCPostProcessor:
         # Error tracking
         self.errors = []  # Collect validation errors during processing
         self.warnings = []  # Non-fatal notes about settings adapted to fit this part
+        self.length_of_cut_error = None  # Set when the stock is too thick for the tool
+        self.length_of_cut_warning = None  # Set when the operator should check the tool's LOC
 
     def apply_material_preset(self, material: str, machine_id: Optional[str] = None):
         """
@@ -408,6 +438,31 @@ class FRCPostProcessor:
             return
         print(f"  ⚠️  NOTE: {warning_msg}")
         self.warnings.append(warning_msg)
+
+    def _check_length_of_cut(self, tube_end_height: Optional[float] = None):
+        """Record an error or warning if this job is too deep for the assumed tool LOC.
+
+        Plates are checked on stock thickness. On tubing `material_thickness` is the wall,
+        which is all the face pattern cuts through; squaring the end or cutting to length
+        mills down half the tube height from each side, so those callers pass
+        `tube_end_height` and the deeper of the two is checked.
+        """
+        to_inches = 1 / 25.4 if self.units == 'mm' else 1.0
+        depth, what = self.material_thickness * to_inches, 'Stock thickness'
+        if tube_end_height is not None and tube_end_height / 2 > self.material_thickness:
+            depth, what = tube_end_height / 2 * to_inches, 'Tube end cut depth, half the tube height,'
+        self.length_of_cut_error, self.length_of_cut_warning = check_length_of_cut(depth, what)
+        if self.length_of_cut_error:
+            self._add_error(self.length_of_cut_error)
+        if self.length_of_cut_warning:
+            self._add_warning(self.length_of_cut_warning)
+
+    def _length_of_cut_header_comment(self) -> List[str]:
+        """The LOC warning as a header comment. The general NOTES block lands after M30,
+        which is too late for something to check before pressing Cycle Start."""
+        if not self.length_of_cut_warning:
+            return []
+        return [f"({sanitize_gcode_comment('WARNING: ' + self.length_of_cut_warning)})"]
 
     def _generate_pause_and_park_gcode(self, title: str, instructions: List[str],
                                        safe_z: float = None) -> List[str]:
@@ -1512,6 +1567,8 @@ class FRCPostProcessor:
         Returns:
             PostProcessorResult with gcode string and stats
         """
+        self._check_length_of_cut()
+
         # Check for validation errors first
         if self.errors:
             print(f"\n❌ Cannot generate G-code: {len(self.errors)} validation error(s) found")
@@ -1627,6 +1684,8 @@ class FRCPostProcessor:
         Coordinates are already in absolute job space (transform_coordinates applied the
         placement offset), so phases from different parts can be freely interleaved.
         """
+        self._check_length_of_cut()
+
         # Fail fast on pre-existing validation errors (same guard as generate_gcode).
         if self.errors:
             return {'interior': [], 'perimeter': [], 'tab_removal': [],
@@ -1846,6 +1905,7 @@ class FRCPostProcessor:
             material_info = f"{material_info} thick"
 
         gcode.append(f"(Material: {material_info})")
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f"(Tool: {self.tool_diameter}\" diam Flat End Mill)")
         gcode.append(f"(Spindle: {self.spindle_speed} RPM)")
 
@@ -4772,6 +4832,10 @@ class FRCPostProcessor:
         # Parse tube dimensions
         tube_width, tube_height = self._parse_tube_size(tube_size)
 
+        self._check_length_of_cut(tube_end_height=tube_height)
+        if self.errors:
+            return PostProcessorResult(success=False, errors=self.errors.copy())
+
         # Calculate toolpath parameters
         tool_radius = self.tool_diameter / 2.0
         stepover = self.tool_diameter * 0.4  # 40% stepover for roughing
@@ -4810,6 +4874,7 @@ class FRCPostProcessor:
         gcode.append('( PENGUINCAM TUBE FACING OPERATION )')
         gcode.append(f'( Generated: {timestamp_display} )')
         gcode.append(f'( Tube size: {tube_size} )')
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f'( Tool: {self.tool_diameter:.3f}" end mill )')
         gcode.append('( )')
         gcode.append('( SETUP INSTRUCTIONS: )')
@@ -4904,7 +4969,7 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode),
             filename=filename,
-            warnings=[],
+            warnings=self.warnings.copy(),
             stats={
                 'operation': 'tube_facing',
                 'tube_size': tube_size,
@@ -4974,6 +5039,9 @@ class FRCPostProcessor:
         Returns:
             PostProcessorResult with gcode string and stats
         """
+        self._check_length_of_cut(
+            tube_end_height=tube_height if (square_end or cut_to_length) else None)
+
         # Check for validation errors first (both faces, in two-face mode).
         combined_errors = list(self.errors)
         if second_face_pp is not None:
@@ -5003,6 +5071,7 @@ class FRCPostProcessor:
         if hasattr(self, 'user_name') and self.user_name:
             gcode.append(f'( User: {self.user_name} )')
         gcode.append(f'( Tube height: {tube_height:.3f}" )')
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f'( Tool: {self.tool_diameter:.3f}" end mill )')
         gcode.append(f'( Material: {self.spindle_speed} RPM, {self.feed_rate:.1f} ipm )')
         if two_face:
@@ -5227,7 +5296,7 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode),
             filename=filename,
-            warnings=[],
+            warnings=self.warnings.copy(),
             stats={
                 'operation': 'tube_pattern',
                 'tube_height': tube_height,

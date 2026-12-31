@@ -67,7 +67,8 @@ except ImportError:
 
 # Import postprocessor directly (for API calls instead of subprocess)
 from frc_cam_postprocessor import (
-    FRCPostProcessor, PostProcessorResult, assemble_job_gcode, validate_job_layout,
+    FRCPostProcessor, PostProcessorResult, assemble_job_gcode, check_length_of_cut,
+    validate_job_layout,
 )
 
 # Import team config management
@@ -1142,6 +1143,9 @@ def process_file():
                 log(f"❌ Post-processor API failed!")
                 for error in result.errors:
                     log(f"   Error: {error}")
+                if pp.length_of_cut_error:
+                    return jsonify({'error': pp.length_of_cut_error,
+                                    'details': '\n'.join(result.errors)}), 400
                 return jsonify({
                     'error': 'Post-processor failed',
                     'details': '\n'.join(result.errors)
@@ -1271,6 +1275,12 @@ def process_job():
         thickness = float(job.get('thickness', 0.25))
         tab_spacing = float(job.get('tab_spacing', 6.0))
         machine_id = job.get('machine_id')
+
+        # One stock sheet per job, so refuse it once here rather than once per part.
+        length_of_cut_error, length_of_cut_warning = check_length_of_cut(thickness)
+        if length_of_cut_error:
+            return jsonify({'error': length_of_cut_error}), 400
+
         timestamp_str = request.form.get('timestamp', '')
 
         # Stock size (and G54 origin) are derived server-side from the placed parts'
@@ -1310,7 +1320,8 @@ def process_job():
         prepared = []
         placed = []
         gen_errors = []
-        job_warnings = []  # per-part settings adapted to fit; surfaced, never fatal
+        # Per-part settings adapted to fit; surfaced, never fatal.
+        job_warnings = [length_of_cut_warning] if length_of_cut_warning else []
         for i, part in enumerate(parts_spec):
             fidx = part.get('file_index', i)
             if fidx not in saved_paths:
@@ -1375,7 +1386,8 @@ def process_job():
                 'tab_removal': phases['tab_removal'],
             })
             for note in getattr(item['pp'], 'warnings', []):
-                job_warnings.append(f"{item['name']}: {note}")
+                if note != length_of_cut_warning:  # already listed once for the whole sheet
+                    job_warnings.append(f"{item['name']}: {note}")
             minx, miny, maxx, maxy = item['bbox']
             response_parts.append({
                 'index': i, 'name': item['name'],
