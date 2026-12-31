@@ -13,7 +13,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import ezdxf
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import orient
 
 from frc_cam_postprocessor import FRCPostProcessor
@@ -312,6 +312,88 @@ class TestRampNoLongerDescendsThroughAir(_TabCase):
             ramps = [float(m) for m in re.findall(r'\(Ramp-in: ([\d.]+)"', body)]
             self.assertGreater(len(ramps), 1)
             self.assertAlmostEqual(max(ramps), min(ramps), places=4)
+
+
+class TestLapStartsWhereTheRampEnded(unittest.TestCase):
+    """The full-depth lap restarted from the beginning of the segment the ramp ended in. On
+    a real part that backed the cutter up through tab 1 at full depth, shifted every later
+    tab, and closed the loop straight past a vertex."""
+
+    # Long edges, so the ramp ends partway along one.
+    RECT = [(0, 0), (3.76, 0), (3.76, 1.754), (0, 1.754)]
+    ELL = [(0, 0), (5, 0), (5, 2), (2, 2), (2, 5), (0, 5)]
+
+    def _check(self, points, kind):
+        perimeter = kind == 'perimeter'
+        pp = FRCPostProcessor(material_thickness=0.25, tool_diameter=0.236, units='inch',
+                              config=_config(tab_width=0.25, tab_height=0.15,
+                                             max_slotting_depth=0.2))
+        pp.apply_material_preset('aluminum')
+        plans, plan = [], pp._plan_tab_zones
+
+        def record(length, keepout, gcode):
+            plans.append((length, keepout, plan(length, keepout, gcode)))
+            return plans[-1][2]
+
+        pp._plan_tab_zones = record
+        gcode = pp._generate_contour_gcode(points, kind, 1 if perimeter else -1,
+                                           perimeter, False)
+        self.assertEqual(pp.errors, [])
+        (length, ramp, (tab_z, zones)), = plans
+        self.assertGreaterEqual(len(zones), 3)
+
+        offset = orient(Polygon(points).buffer(pp.tool_radius * (1 if perimeter else -1)), 1.0)
+        # Same start vertex and direction as the generator, so distances line up with zones.
+        coords = list(offset.exterior.coords)[:-1][::-1 if perimeter else 1]
+        loop = LineString(coords + coords[:1])
+        vertices = [loop.project(Point(c)) for c in coords]
+        self.assertGreater(min(abs(ramp - v) for v in vertices), 0.01,
+                           "test needs the ramp to end partway along an edge")
+
+        # Replay the final pass, sampling every move made below the tab top.
+        final = gcode[max(i for i, l in enumerate(gcode) if 'PASS' in l):]
+        x = y = z = None
+        full_depth = []
+        for line in final:
+            words = dict(re.findall(r'([XYZ])(-?[\d.]+)', line.split(';')[0]))
+            if not line.startswith('G1') or not words:
+                continue
+            nx, ny, nz = (float(words.get(k, v)) if k in words else v
+                          for k, v in (('X', x), ('Y', y), ('Z', z)))
+            if x is not None and z is not None and (nx, ny) != (x, y):
+                steps = max(1, math.ceil(math.dist((x, y), (nx, ny)) / 0.01))
+                for k in range(steps + 1):
+                    t = k / steps
+                    pt = Point(x + t * (nx - x), y + t * (ny - y))
+                    self.assertLess(loop.distance(pt), 2e-3, f"left the contour: {line}")
+                    d = loop.project(pt)
+                    if z + t * (nz - z) < tab_z - 1e-6:
+                        for start, end in zones:
+                            self.assertFalse(start + 2e-3 < d < end - 2e-3,
+                                             f"cut into tab {start:.3f}-{end:.3f}: {line}")
+                    if max(z, nz) <= pp.cut_depth + 1e-6:
+                        full_depth.append(d)
+            x, y, z = nx, ny, nz
+
+        # Everything that is not a tab has to be cut through.
+        for i in range(int(length / 0.02)):
+            d = i * 0.02
+            if any(start - 0.02 < d < end + 0.02 for start, end in zones):
+                continue
+            self.assertLess(min(abs(d - f) for f in full_depth), 0.02,
+                            f"left uncut at {d:.2f} of {length:.2f}")
+
+    def test_rectangular_perimeter(self):
+        self._check(self.RECT, 'perimeter')
+
+    def test_concave_perimeter(self):
+        self._check(self.ELL, 'perimeter')
+
+    def test_rectangular_pocket(self):
+        self._check(self.RECT, 'pocket')
+
+    def test_concave_pocket(self):
+        self._check(self.ELL, 'pocket')
 
 
 if __name__ == '__main__':
