@@ -23,8 +23,8 @@ mode. See `FRCPostProcessor._modal_setup_gcode`.
 
 The one exception is `G53`, which is non-modal and applies only to the block it appears
 in, so `G53 G0 Z...` must stay on one line. That line is only emitted when
-`park_position` is configured (see below) - a controller that rejects multi-G-word blocks
-would likely reject it too, so leave `park_position` unset on such machines.
+`park_position` or a `tools:` library is configured (see below) - a controller that rejects
+multi-G-word blocks would likely reject it too, so leave both unset on such machines.
 
 Every tool is assumed to have at least **0.5" length of cut (LOC)**. Stock thicker than 0.5"
 is refused, and stock thicker than 0.375" adds a warning to check the tool, in the app and in
@@ -37,13 +37,14 @@ Four features are **opt-in via config** and, if enabled, add codes or assumption
 every controller supports:
 
 * **`park_position`** (machine-coordinate park) → emits `G53` machine moves. Leave it out
-  for controllers that don't support `G53` (e.g. GRBL behaves unexpectedly). This is
-  the ONLY thing that puts `G53` in the output.
+  for controllers that don't support `G53` (e.g. GRBL behaves unexpectedly). This and
+  `tools:` are the only things that put `G53` in the output.
 * **`tools:`** (per-machine tool library) → each program starts with `T<n> M6` and
   `G43 H<n>` right after the modal block (whose `G49` would otherwise cancel length comp)
   and before the spindle start and first Z move. Assumes the controller has a tool table
   with that tool's length measured (Tormach PathPilot, LinuxCNC, Mach). Leave it out on
-  GRBL/Carbide Motion, which reject `M6`.
+  GRBL/Carbide Motion, which reject `M6`. Also emits `G53 G0 Z0` after the tool change and
+  after every pause (see section 3).
 * **`machine.coolant`** (`Air`/`Mist`/`Flood`) → emits `M7`/`M8`/`M9`. Leave it out (or set
   `None`) on controllers without coolant M-codes (stock GRBL rejects `M7` unless compiled
   with it).
@@ -71,7 +72,8 @@ general G-code sender rather than importing it into Easel.
   jig. When an alternate WCS is used the program switches to it after spindle start and
   resets to `G54` before program end.
 * **G53** machine-coordinate moves appear **only** when `park_position` is configured
-  (the end-of-program / tube-flip gantry park). With no `park_position`, the program is
+  (the end-of-program / tube-flip gantry park) or the program uses a `tools:` entry (the full
+  Z raise before the first XY move). With neither, the program is
   entirely work-coordinate and portable.
 
 ---
@@ -83,5 +85,9 @@ general G-code sender rather than importing it into Easel.
   `z_reference.safe_height` if set, else `material_thickness + clearance`. No assumption is
   made about where machine Z=0 sits — that was the old `G53`-based behavior and is gone by
   default.
-* If you enable `park_position`, then (and only then) the program assumes machine Z=0 is a
-  safe high position, since the park raises to `G53 Z<park_z>`.
+* If you enable `park_position` or `tools:`, then (and only then) the program relies on a safe
+  high machine Z: `park_position.z` if set, else machine Z=0, the top of travel on a Tormach.
+* On those machines, after the tool change and after every pause the order is always **Z fully
+  up (`G53 G0 Z...`), then XY, then Z down over the cut**. The spindle may be over the tool
+  setter, tool rack or park spot, so it must not go down before it has moved, and Z may still
+  be low, so XY must not move first. See `FRCPostProcessor._raise_z_gcode`.

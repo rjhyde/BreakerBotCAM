@@ -51,7 +51,8 @@ class SafeTestPostProcessor(FRCPostProcessor):
                 continue
             
             # Raise all Z heights by safety offset
-            if 'Z' in line and not line.strip().startswith('('):
+            # (not G53 ones: machine coordinates, already at the top of travel)
+            if 'Z' in line and not line.strip().startswith(('(', 'G53')):
                 # Parse and modify Z values
                 parts = line.split(';')
                 code_part = parts[0]

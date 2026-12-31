@@ -117,6 +117,14 @@
     var lines = gcode.split('\n');
     var moves = [];
     var cx = 0, cy = 0, cz = 0;
+    // G53 moves are in machine coordinates, so their real height over the work is unknown.
+    // A G53 Z raise is drawn at the highest work Z in the program: without it, the XY move
+    // that follows would be drawn at the old Z, straight through the stock.
+    var topZ = 0;
+    lines.forEach(function (l) {
+      var m = /^\s*G[0-3]\b/.test(l) && l.split(/[;(]/)[0].match(/Z(-?[\d.]+)/);
+      if (m) topZ = Math.max(topZ, parseFloat(m[1]));
+    });
     var b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity, minZ: Infinity, maxZ: -Infinity };
     function track(x, y, z) {
       if (x < b.minX) b.minX = x; if (x > b.maxX) b.maxX = x;
@@ -126,6 +134,7 @@
     for (var li = 0; li < lines.length; li++) {
       var t = lines[li].trim();
       if (!t || t.charAt(0) === '(' || t.charAt(0) === ';') continue;
+      if (/^G53\b.*Z/.test(t.split(/[;(]/)[0])) { cz = topZ; continue; }
       var gm = t.match(/^(G[0-3])\b/);
       if (!gm) continue;
       var type = gm[1];
