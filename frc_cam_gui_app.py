@@ -1207,6 +1207,8 @@ def process_file():
             # taller than the stock being cut). Not failures - the operator just needs to
             # know what changed, since they usually cannot edit the team config themselves.
             'warnings': result.warnings,
+            # What the program really does (depth, tabs, pause, ...), for a check before cutting.
+            'settings': result.settings,
             'parameters': parameters
         }
 
@@ -1384,6 +1386,7 @@ def process_job():
                 'place_y': item['place_y'], 'rotation': item['rotation'],
                 'interior': phases['interior'], 'perimeter': phases['perimeter'],
                 'tab_removal': phases['tab_removal'],
+                'perimeter_tabs': phases['perimeter_tabs'],
             })
             for note in getattr(item['pp'], 'warnings', []):
                 if note != length_of_cut_warning:  # already listed once for the whole sheet
@@ -1426,6 +1429,7 @@ def process_job():
             'stock': {'width': round(stock_w, 4), 'height': round(stock_h, 4)},
             'parts': response_parts,
             'warnings': job_warnings,
+            'settings': result.settings,
         })
 
     except ValueError as e:

@@ -2951,7 +2951,8 @@ class TestMultiPartEngine(unittest.TestCase):
         phases = pp.generate_part_phases()
         return {'name': name, 'place_x': place_x, 'place_y': place_y, 'rotation': 0,
                 'interior': phases['interior'], 'perimeter': phases['perimeter'],
-                'tab_removal': phases['tab_removal']}
+                'tab_removal': phases['tab_removal'],
+                'perimeter_tabs': phases['perimeter_tabs']}
 
     def test_assemble_emits_single_header_and_footer(self):
         import re
