@@ -105,16 +105,17 @@ python frc_cam_postprocessor.py part.dxf output.gcode --thickness 0.25 --sacrifi
 
 ## G-Code Header
 
-The generated G-code includes clear setup instructions:
+Every program opens with a short summary of what it really does, also shown in the app
+above the 3D preview:
 
 ```gcode
-(Z-AXIS COORDINATE SYSTEM:)
-(  Z=0 is at SACRIFICE BOARD (bottom))
-(  Material top is at Z=0.2500")
-(  Cut depth: Z=-0.0200" (0.0200" into sacrifice board))
-(  Safe height: Z=0.3500")
-(  ** Zero your Z-axis to the sacrifice board surface **)
+(===== CHECK BEFORE CUTTING =====)
+(MAX DEPTH: Z-0.0200", 0.2700" below the top of the stock, 0.0200" into the spoilboard)
+(Z0 IS: TOP OF THE SPOILBOARD, not the top of the stock. Check it before running)
 ```
+
+The depth is read from the finished moves, not from the config. Tabs, screw pause, parking,
+coolant and which config was loaded follow (see `_add_key_settings`).
 
 ## Console Output
 

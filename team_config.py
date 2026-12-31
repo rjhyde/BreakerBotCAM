@@ -281,6 +281,9 @@ class TeamConfig:
         if config_data is None:
             config_data = {}
 
+        # True when no team config was supplied, so every setting is a built-in default.
+        self.is_default = not config_data
+
         # Normalize to v2 structure internally for consistent API. Deep-copy first so we
         # never mutate the caller's dict (e.g. the session config), then convert any
         # unit-string length values (e.g. "4mm") to inch floats so all downstream readers
@@ -491,8 +494,12 @@ class TeamConfig:
 
     @property
     def machine_name(self) -> str:
-        """Machine model name"""
-        return self._get('machine', 'name')
+        """Machine model name: `machine.name`, else the machine's own display `name` (where
+        the v2 template puts it), else the default."""
+        config = self.get_machine_config()
+        nested = (config.get('machine') or {}).get('name')
+        display = None if self.is_default else config.get('name')
+        return nested or display or self._get('machine', 'name')
 
     @property
     def machine_manufacturer(self) -> str:

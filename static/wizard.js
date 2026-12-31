@@ -1448,10 +1448,25 @@
     el.hidden = !notes.length;
   }
 
+  function showSettings(resp) {
+    var list = $('#preview-settings-list');
+    if (!list) return;
+    list.textContent = '';
+    (resp.settings || []).forEach(function (s) {
+      var dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = s.label;
+      dd.textContent = s.value;
+      if (s.alert) dd.className = 'alert';
+      list.appendChild(dt);
+      list.appendChild(dd);
+    });
+  }
+
   function showResult(resp) {
     $('#gen-status').textContent = '';
     $('#preview-result').hidden = false;
     showNotes(resp);
+    showSettings(resp);
     var t = resp.cycle_time ? ('Estimated cycle time: ' + resp.cycle_time) : '';
     var n;
     if (state.mode === 'tubing') { n = state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'); }
