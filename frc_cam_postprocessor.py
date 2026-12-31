@@ -4253,7 +4253,7 @@ class FRCPostProcessor:
             ramp_points = []
             current_ramp_dist = 0
             current_z = ramp_start_height
-            ramp_end_segment = 0  # Track which segment the ramp ends on
+            next_vertex = 0  # First contour vertex the full-depth lap heads for after the ramp
 
             for i in range(len(offset_points)):
                 p1 = offset_points[i]
@@ -4268,7 +4268,7 @@ class FRCPostProcessor:
                     z_at_end = ramp_start_height - (current_ramp_dist + seg_len) / ramp_distance * ramp_depth
                     ramp_points.append((p2[0], p2[1], z_at_end))
                     current_ramp_dist += seg_len
-                    ramp_end_segment = i + 1  # Ramp ends at the end of this segment
+                    next_vertex = i + 1  # Ramp has reached this vertex
                 else:
                     # Partial segment - ramp ends partway through
                     remaining_ramp = ramp_distance - current_ramp_dist
@@ -4277,7 +4277,7 @@ class FRCPostProcessor:
                     final_y = p1[1] + t * (p2[1] - p1[1])
                     ramp_points.append((final_x, final_y, pass_cut_depth))
                     current_ramp_dist = ramp_distance
-                    ramp_end_segment = i  # Ramp ends partway through this segment
+                    next_vertex = i + 1  # Ramp ends partway to this vertex
                     break
 
             # Execute ramp moves using ramp feed rate
@@ -4335,10 +4335,13 @@ class FRCPostProcessor:
             # the old straight-line behavior.
             tab_waypoints_by_idx = {}  # tab_idx -> [(x, y), (x, y), ...]
 
-            # Create perimeter points list starting from where ramp ended
-            # Continue from ramp_end_segment to end, then wrap around to start
-            remaining_points = offset_points[ramp_end_segment:] + offset_points[:ramp_end_segment]
-            remaining_lengths = segment_lengths[ramp_end_segment:] + segment_lengths[:ramp_end_segment]
+            # One full lap at depth that starts AND ends exactly where the ramp ended. It must
+            # not restart from the beginning of the segment the ramp ended in: that backs the
+            # cutter up at full depth, through any tab just past the ramp, and leaves
+            # current_distance out of step with the real position for every tab after it.
+            ramp_end = ramp_points[-1][:2] if ramp_points else offset_points[0]
+            lap_points = ([ramp_end] + offset_points[next_vertex:]
+                          + offset_points[:next_vertex] + [ramp_end])
 
             # Helper function to process a segment with tab checking
             def process_segment(p1, p2, seg_start_dist, seg_length):
@@ -4432,25 +4435,11 @@ class FRCPostProcessor:
                         # Normal cutting move (at cut depth)
                         gcode.append(f"G1 X{end_x:.4f} Y{end_y:.4f} F{self.feed_rate}")
 
-            # Process all segments from where ramp ended to closing
-            for i in range(len(remaining_points) - 1):
-                p1 = remaining_points[i]
-                p2 = remaining_points[i + 1]
-                seg_length = remaining_lengths[i]
-
+            # Zero-length segments (ramp ended exactly on a vertex) are skipped
+            for p1, p2 in zip(lap_points, lap_points[1:]):
+                seg_length = self._distance_2d(p1, p2)
                 process_segment(p1, p2, current_distance, seg_length)
                 current_distance += seg_length
-
-            # Close the perimeter by returning to where ramp ended
-            if ramp_points:
-                ramp_end_x, ramp_end_y, _ = ramp_points[-1]
-                last_point = remaining_points[-1]
-
-                # Calculate closing segment
-                closing_length = self._distance_2d((ramp_end_x, ramp_end_y), last_point)
-
-                # Process closing segment
-                process_segment(last_point, (ramp_end_x, ramp_end_y), current_distance, closing_length)
 
             # Store tab positions from final pass for removal
             if is_final_pass:
