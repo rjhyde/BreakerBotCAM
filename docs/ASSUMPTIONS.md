@@ -26,6 +26,13 @@ in, so `G53 G0 Z...` must stay on one line. That line is only emitted when
 `park_position` is configured (see below) - a controller that rejects multi-G-word blocks
 would likely reject it too, so leave `park_position` unset on such machines.
 
+Every tool is assumed to have at least **0.5" length of cut (LOC)**. Stock thicker than 0.5"
+is refused, and stock thicker than 0.375" adds a warning to check the tool, in the app and in
+the G-code header. The limits are `ASSUMED_MIN_LOC` and `LOC_CHECK_DEPTH` in
+`frc_cam_postprocessor.py`. They apply to stock thickness, so the cut into the spoilboard is
+extra. For tubing they apply to the wall, or to half the tube height when squaring the end or
+cutting to length.
+
 Four features are **opt-in via config** and, if enabled, add codes or assumptions that not
 every controller supports:
 
