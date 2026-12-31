@@ -531,7 +531,8 @@ class TeamConfig:
         """Optional machine-coordinate park as (x, y, z), or None if not configured.
 
         Only when this is set does the post-processor emit the G53 machine-coordinate
-        park (raise Z, move gantry to a fixed spot). Absent -> no G53 anywhere, so the
+        park (raise Z, move gantry to a fixed spot). Absent, and with no tool library ->
+        no G53 anywhere, so the
         output stays portable across controllers (GRBL/Easel/WinCNC)."""
         x = self._get('machine', 'park_position', 'x')
         y = self._get('machine', 'park_position', 'y')
@@ -1026,7 +1027,7 @@ machine:
     z_max: 8.0
 
   # OPTIONAL end-of-program park in MACHINE coordinates (moves the gantry out of the way
-  # for part access). This is the ONLY thing that puts G53 in the output, so OMIT this
+  # for part access). This puts G53 in the output (so does a tool library), so OMIT this
   # whole block on controllers that don't support G53 (e.g. GRBL/Easel). Machine-specific.
   park_position:
     x: 0.5      # X position when parking (machine coords)

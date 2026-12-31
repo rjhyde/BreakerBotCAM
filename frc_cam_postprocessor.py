@@ -292,8 +292,8 @@ class FRCPostProcessor:
         self.tube_facing_params = config.get_tube_facing_params()
 
         # Machine-specific constants from config. park_position is optional (a machine
-        # coordinate tuple or None); when None, no G53 is emitted and the output is
-        # portable across controllers.
+        # coordinate tuple or None). With neither this nor a tool number, no G53 is emitted
+        # and the output is portable across controllers (see _machine_safe_z).
         self.park_position = config.park_position  # (x, y, z) machine coords, or None
         self.safe_clearance_height = config.safe_clearance_height  # configured G54 ceiling, or None
         # Work coordinate system for tube ops. 'G54' (default) = operator zeros G54 to the
@@ -593,6 +593,9 @@ class FRCPostProcessor:
         6. Restarts spindle and air blast after CYCLE START
         7. Dwells for spindle spin-up
 
+        On machines with G53 (see _raise_z_gcode), step 6 first raises Z fully, so the
+        next move must be XY.
+
         Args:
             title: Title for the pause section (e.g., "PAUSE FOR TUBE FLIP")
             instructions: List of instruction lines to display to operator
@@ -622,6 +625,7 @@ class FRCPostProcessor:
         gcode.append('')
         gcode.append('( === RESTART AFTER PAUSE === )')
         gcode.append('G90  ; Ensure absolute positioning mode')
+        gcode.extend(self._raise_z_gcode())
         gcode.append(f'S{self.spindle_speed} M3  ; Spindle on')
         coolant_on = self._coolant_on_gcode()
         if coolant_on:
@@ -1849,9 +1853,9 @@ class FRCPostProcessor:
 
     # ---- Portability helpers: work-coordinate safe moves + optional coolant/park -------
     # Everything below emits G54 work-coordinate G-code by default. Machine-coordinate
-    # (G53) motion appears ONLY when a park_position is configured, and coolant M-codes
-    # ONLY when a coolant type is configured - so the default output runs on GRBL, Easel,
-    # WinCNC, Mach, etc.
+    # (G53) motion appears ONLY when a park_position is configured or the program changes
+    # tools (see _machine_safe_z), and coolant M-codes ONLY when a coolant type is
+    # configured - so the default output runs on GRBL, Easel, WinCNC, Mach, etc.
 
     def _modal_setup_gcode(self):
         """The modal state every program opens with, one code per line.
@@ -1895,6 +1899,32 @@ class FRCPostProcessor:
             f'T{n} M6  ; Tool change to tool {n}',
             f'G43 H{n}  ; Tool length compensation from tool table entry {n}',
         ]
+
+    def _machine_safe_z(self) -> Optional[float]:
+        """Machine-coordinate Z that clears everything, or None if we can't rely on G53.
+
+        GRBL-type controllers mishandle G53, so it is only used where the config already
+        shows the controller is a full one: a park_position (which is G53 itself, and says
+        which Z is safe) or a tool from the tool library (T/M6/G43, which GRBL rejects).
+        Without a park Z, machine Z0 is the top of travel, as on Tormach PathPilot."""
+        if self.park_position:
+            return self.park_position[2]
+        return 0.0 if self.tool_number else None
+
+    def _raise_z_gcode(self) -> List[str]:
+        """Raise Z fully before the first XY move after a tool change or a pause.
+
+        There the spindle can be anywhere: over the tool rack, the tool setter or the park
+        spot, or still low from zeroing when M6 finds the tool already loaded. Going to the
+        work-coordinate safe height first could lower the tool onto whatever is below it,
+        and moving XY first could drag it through a clamp. So: Z up, then XY, then Z down
+        over the cut. When this returns lines, the caller must NOT emit a work-coordinate
+        Z move until after an XY move. Returns [] when _machine_safe_z() is None, and those
+        machines keep the portable order, work-coordinate safe Z first."""
+        z = self._machine_safe_z()
+        if z is None:
+            return []
+        return [f'G53 G0 Z{z:.4f}  ; Raise Z fully before any XY move']
 
     def _safe_z(self) -> float:
         """Work-coordinate (G54) safe retract height above Z=0 (sacrifice board). Uses the
@@ -2083,6 +2113,8 @@ class FRCPostProcessor:
         else:
             gcode.append("G21  ; Millimeters")
         gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
 
         gcode.append("")
 
@@ -2098,10 +2130,12 @@ class FRCPostProcessor:
         gcode.append("G54  ; " + ("Work coordinate system" if is_multilayer else "Use work coordinate system 1"))
         gcode.append("")
 
-        # Initial positioning: retract to a safe height in WORK coordinates (G54) so this
-        # is portable across controllers - no G53 machine move (which assumes machine Z=0
-        # is a safe high position, an assumption that breaks on GRBL/Easel/WinCNC).
-        gcode.append(f"G0 Z{self._safe_z():.4f}  ; Safe Z clearance")
+        # Initial positioning. If Z was raised with G53 above, it stays up until the first
+        # feature is under the tool. Otherwise retract to a safe height in WORK coordinates
+        # (G54), which is portable: G53 assumes machine Z=0 is a safe high position, and that
+        # breaks on GRBL/Easel/WinCNC.
+        if not raise_z:
+            gcode.append(f"G0 Z{self._safe_z():.4f}  ; Safe Z clearance")
         gcode.append("G0 X0 Y0  ; " + ("Origin" if is_multilayer else "Rapid to work origin"))
         gcode.append("")
 
@@ -5005,6 +5039,8 @@ class FRCPostProcessor:
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
         gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -5016,14 +5052,15 @@ class FRCPostProcessor:
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
 
-        # Safe height above the tube, in work coordinates (portable - no G53).
+        # Safe height above the tube, in work coordinates.
         tube_safe_z = tube_height + 0.25
 
         # === PHASE 1: FACE FIRST HALF ===
         gcode.append('( === PHASE 1: FACE FIRST HALF === )')
         gcode.append('( Face from Y=-0.125 to Y=+0.125 )')
         gcode.append('')
-        gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
+        if not raise_z:  # else Z is already fully up, and comes down over the cut
+            gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
         gcode.append('G0 X0 Y0  ; Rapid to work origin')
         gcode.append('')
 
@@ -5048,7 +5085,8 @@ class FRCPostProcessor:
         gcode.append('( === PHASE 2: FACE SECOND HALF === )')
         gcode.append('( Face from Y=-0.250 to Y=-0.125 )')
         gcode.append('')
-        gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
+        if not raise_z:  # else Z is already fully up, and comes down over the cut
+            gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
         gcode.append('G0 X0 Y0  ; Rapid to work origin')
         gcode.append('')
 
@@ -5213,6 +5251,8 @@ class FRCPostProcessor:
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
         gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -5224,8 +5264,16 @@ class FRCPostProcessor:
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
 
-        # Safe height above the tube, in work coordinates (portable - no G53).
+        # Safe height above the tube, in work coordinates.
         tube_safe_z = tube_height + 0.25
+
+        # From fully up, the first feature should rapid down to the clearance plane rather
+        # than feed the whole way. After the flip, that feature may belong to the second
+        # face's own processor.
+        if raise_z:
+            self._pending_clearance_rapid = True
+            if second_face_pp is not None:
+                second_face_pp._pending_clearance_rapid = True
 
         # Determine tube width for facing operations
         if tube_width is None:
@@ -5613,12 +5661,12 @@ class FRCPostProcessor:
             else:
                 y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube (tube sits on sacrifice board at Z=0)
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 1: before flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}", phase 1, before flip )')
         else:
             # Phase 2: Cut at tube_length + tool radius compensation (no facing offset)
             y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 2: after flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}", phase 2, after flip )')
 
         # For cut to length, the tool's -Y edge defines the kept part boundary
         # (opposite of tube facing where +Y edge defines the face)
@@ -5919,6 +5967,9 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
 
     gcode = header_pp._generate_gcode_header(timestamp, is_job=True, job_part_count=len(part_jobs))
 
+    # True while Z is still fully raised by _raise_z_gcode and no XY move has followed.
+    z_is_up = header_pp._machine_safe_z() is not None
+
     def _part_label(i, pj):
         name = pj.get('name', f'part {i}')
         px = pj.get('place_x', 0.0)
@@ -5931,6 +5982,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
     def _emit_phase(section_title, phase_key):
         """Append every part's body for one phase, each under its part label + safe Z.
         Returns True if any part contributed lines to this phase."""
+        nonlocal z_is_up
         bodies = [(i, pj) for i, pj in enumerate(part_jobs, 1) if pj.get(phase_key)]
         if not bodies:
             return False
@@ -5939,7 +5991,10 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         for i, pj in bodies:
             gcode.append("")
             gcode.append(_part_label(i, pj))
-            gcode.append(f"G0 Z{header_pp._safe_z():.4f}  ; Safe Z between parts")
+            if z_is_up:
+                z_is_up = False  # Fully up from the header or pause: XY first, then down
+            else:
+                gcode.append(f"G0 Z{header_pp._safe_z():.4f}  ; Safe Z between parts")
             gcode.extend(pj[phase_key])
         return True
 
@@ -5958,6 +6013,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
                 'Fixture every part securely before perimeter cutting'
             ]
         ))
+        z_is_up = header_pp._machine_safe_z() is not None
 
     # Phase C: all parts' perimeters (tab removal deferred to phase D).
     _emit_phase("PHASE: PERIMETERS", 'perimeter')
