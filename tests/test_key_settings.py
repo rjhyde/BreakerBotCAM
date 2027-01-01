@@ -5,6 +5,8 @@ import json
 import re
 import unittest
 
+import ezdxf
+
 from frc_cam_gui_app import app, limiter
 from frc_cam_postprocessor import lowest_programmed_z
 from tests.test_length_of_cut import _square_dxf_bytes
@@ -69,7 +71,9 @@ class TestKeySettings(unittest.TestCase):
         self.assertLess(start, 10)
         self.assertEqual(header[start + 1:start + 1 + len(settings)],
                          [f"({s['label'].upper()}: {s['value']})" for s in body['settings']])
-        self.assertEqual([s['label'] for s in body['settings'][:2]], ['Max depth', 'Z0 is'])
+        labels = [s['label'] for s in body['settings']]
+        self.assertEqual(labels[labels[0] == 'WARNING':][:2], ['Max depth', 'Z0 is'])
+        self.body = body
         return settings
 
     def _process(self, config, size=4.0, layers=None, **fields):
@@ -79,11 +83,11 @@ class TestKeySettings(unittest.TestCase):
         return self._result(self.client.post('/process', data=data,
                                              content_type='multipart/form-data'))
 
-    def _job(self, config, sizes):
+    def _job(self, config, sizes, **fields):
         self._session(config)
         job = {'material': 'plywood', 'tool_diameter': 0.236, 'thickness': 0.25, 'name': 'job',
                'parts': [{'file_index': i, 'name': str(i), 'place_x': 6 * i, 'place_y': 0,
-                          'rotation': 0} for i in range(len(sizes))]}
+                          'rotation': 0} for i in range(len(sizes))], **fields}
         data = {f'file_{i}': (io.BytesIO(_square_dxf_bytes(s)), f'{i}.dxf')
                 for i, s in enumerate(sizes)}
         data['job'] = json.dumps(job)
@@ -151,6 +155,88 @@ class TestKeySettings(unittest.TestCase):
         self.assertIn('JIG SURFACE', s['Z0 is']['value'])
         self.assertIn('stops 1 time for you to flip', s['Pause']['value'])
         self.assertNotIn('Tabs', s)
+
+    def _switched(self, route, config, switches):
+        """Run one program with `switches`; return (settings, G-code without the source line)."""
+        if route == 'job':
+            s = self._job(config, [4.0, 4.0], switches=switches)
+        else:
+            s = self._process(config, switches=json.dumps(switches), timestamp='2026-01-01 10:00:00',
+                              layers=['Z_0p0000', 'Z_0p2500'] if route == '2.5d' else None)
+        return s, [l for l in self.body['gcode'].split('\n')
+                   if not l.startswith(('(SETTINGS FROM', '(Generated'))]
+
+    def test_switch_makes_the_same_program_as_the_config_would(self):
+        cases = [
+            ({'tabs': False}, {'tabs': {'enabled': False}}, 'tabs'),
+            ({'remove_tabs': False}, {'tabs': {'remove_tabs': False}}, 'tab removal'),
+            ({'screw_pause': False}, {'fixturing': {'pause_before_perimeter': False}}, 'screw pause'),
+        ]
+        for route in ('job', 'plate', '2.5d'):
+            _, plain = self._switched(route, CONFIG, {})
+            for switches, changes, name in cases:
+                with self.subTest(route=route, switches=switches):
+                    s, got = self._switched(route, CONFIG, switches)
+                    self.assertIn(f'CHANGED for this job only: {name}', s['Settings from']['value'])
+                    with self.client.session_transaction() as sess:
+                        self.assertEqual(sess['team_config_data'], CONFIG)
+                    s, want = self._switched(route, self._config(**changes), {})
+                    self.assertNotIn('CHANGED', s['Settings from']['value'])
+                    self.assertEqual(got, want)
+                    self.assertNotEqual(got, plain)
+
+    def test_switches_offered(self):
+        def offered(s):
+            return {w['key']: (w['on'], w['changed']) for row in s.values() for w in row.get('switches', [])}
+        self.assertEqual(offered(self._process(CONFIG)),
+                         {'tabs': (True, False), 'remove_tabs': (True, False), 'screw_pause': (True, False)})
+        # Setting a switch to what the config says already is not a change.
+        self.assertEqual(offered(self._process(CONFIG, switches='{"tabs": false, "screw_pause": true}')),
+                         {'tabs': (False, True), 'screw_pause': (True, False)})
+        tube = self._process(CONFIG, material='aluminum_tube', thickness='0.125', tube_height='1.0')
+        self.assertEqual(offered(tube), {})
+
+    def test_only_known_switches_are_accepted(self):
+        self._session(CONFIG)
+        for bad in ('{"park_position": true}', '{"tabs": "off"}', '{"tabs": 0}', '[1]', 'x'):
+            with self.subTest(bad=bad):
+                resp = self.client.post('/process', content_type='multipart/form-data', data={
+                    'material': 'plywood', 'thickness': '0.25', 'switches': bad,
+                    'file': (io.BytesIO(_square_dxf_bytes(4.0)), 'part.dxf')})
+                self.assertEqual(resp.status_code, 400)
+
+    def test_warns_when_nothing_holds_the_part(self):
+        off = {'pause_before_perimeter': False}
+        self.assertNotIn('WARNING', self._process(CONFIG))
+        self.assertNotIn('WARNING', self._process(self._config(tabs={'enabled': False})))
+        self.assertNotIn('WARNING', self._process(self._config(tabs={'remove_tabs': False}, fixturing=off)))
+        s = self._process(self._config(fixturing=off))
+        self.assertIn('NOTHING HOLDS THE PART once the tabs are cut off', s['WARNING']['value'])
+        s = self._process(CONFIG, switches='{"tabs": false, "screw_pause": false}')
+        self.assertIn('NOTHING HOLDS THE PART during the outside cut', s['WARNING']['value'])
+        s = self._job(self._config(tabs={'remove_tabs': False}, fixturing=off), [4.0, 0.15])
+        self.assertIn('NOTHING HOLDS 1 OF 2 PARTS', s['WARNING']['value'])
+
+    def test_tabs_off_says_large_cutouts_come_loose(self):
+        doc = ezdxf.new('R2010')
+        for a, b in ((0, 8), (1, 7)):
+            doc.modelspace().add_lwpolyline([(a, a), (b, a), (b, b), (a, b)], close=True)
+        text = io.StringIO()
+        doc.write(text)
+        for on in (True, False):
+            s = self._process(CONFIG, switches=json.dumps({'tabs': on}),
+                              file=(io.BytesIO(text.getvalue().encode()), 'part.dxf'))
+            self.assertEqual('middle of 1 large cutout comes loose' in s['Tabs']['value'], not on)
+
+    def test_each_download_is_the_program_that_was_shown(self):
+        bodies = []
+        for on in (True, False):  # same part, same second, so the same file name
+            self._process(CONFIG, timestamp='2026-01-01 10:00:00', switches=json.dumps({'tabs': on}))
+            bodies.append(self.body)
+        for body in bodies:
+            with self.client.get('/download/' + body['filename']) as resp:
+                self.assertEqual(resp.get_data(as_text=True), body['gcode'])
+                self.assertIn('part_20260101_100000.nc', resp.headers['Content-Disposition'])
 
 
 if __name__ == '__main__':

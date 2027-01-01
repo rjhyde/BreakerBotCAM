@@ -298,6 +298,9 @@ class TeamConfig:
         # park/coolant blocks were silently ignored.
         self._active_machine_id = machine_id
 
+        # Choices made in the app for one program only. See with_job_switches().
+        self._job_switches: Dict[str, bool] = {}
+
     def _normalize_to_v2(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Convert any config version to v2 structure internally.
@@ -456,6 +459,39 @@ class TeamConfig:
         bound = copy.copy(self)
         bound._active_machine_id = machine_id
         return bound
+
+    # Settings the operator may change for one program, and the config value behind each.
+    # Short on purpose: limits and safe moves must never be added here.
+    JOB_SWITCHES = {
+        'tabs': ('machining', 'tabs', 'enabled'),
+        'remove_tabs': ('machining', 'tabs', 'remove_tabs'),
+        'screw_pause': ('machining', 'fixturing', 'pause_before_perimeter'),
+    }
+
+    def with_job_switches(self, switches: Optional[Dict[str, bool]]) -> 'TeamConfig':
+        """Return a copy of this config with some JOB_SWITCHES changed for one program.
+
+        The config data itself is shared and never modified. Raises ValueError for anything
+        but a known switch set to true or false.
+        """
+        switches = {} if switches is None else switches
+        if not isinstance(switches, dict):
+            raise ValueError('switches must be an object')
+        for key, on in switches.items():
+            if key not in self.JOB_SWITCHES or not isinstance(on, bool):
+                raise ValueError(f'unknown switch or value: {key}={on!r}')
+        bound = copy.copy(self)
+        bound._job_switches = dict(switches)
+        return bound
+
+    def _switch(self, key: str) -> bool:
+        if key in self._job_switches:
+            return self._job_switches[key]
+        return self._get(*self.JOB_SWITCHES[key])
+
+    def switch_changed(self, key: str) -> bool:
+        """Whether this job's switch differs from what the config says."""
+        return bool(self._switch(key)) != bool(self._get(*self.JOB_SWITCHES[key]))
 
     def get_machine_config(self, machine_id: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -616,17 +652,17 @@ class TeamConfig:
     @property
     def tabs_enabled(self) -> bool:
         """Whether tabs are enabled for perimeter cutting"""
-        return self._get('machining', 'tabs', 'enabled')
+        return self._switch('tabs')
 
     @property
     def remove_tabs(self) -> bool:
         """Whether to automatically remove tabs at end of job"""
-        return self._get('machining', 'tabs', 'remove_tabs')
+        return self._switch('remove_tabs')
 
     @property
     def pause_before_perimeter(self) -> bool:
         """Whether to pause before cutting perimeter (for screw fixturing)"""
-        return self._get('machining', 'fixturing', 'pause_before_perimeter')
+        return self._switch('screw_pause')
 
     @property
     def hole_detection_tolerance(self) -> float:

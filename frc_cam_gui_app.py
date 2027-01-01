@@ -973,6 +973,18 @@ def _detect_tube_dims(dxf_path, rotation):
         return None, None
 
 
+def _write_program(result):
+    """Write a generated program to its own file and return the path.
+
+    The name only has a one-second timestamp, so two programs for the same part could share
+    it. With one path, the later program would replace the one someone is looking at.
+    """
+    path = os.path.join(OUTPUT_FOLDER, f'{secrets.token_hex(8)}_{result.filename}')
+    with open(path, 'w') as f:
+        f.write(result.gcode)
+    return path
+
+
 @app.route('/process', methods=['POST'])
 @limiter.limit("10 per minute")  # Strict limit - CPU intensive operation
 def process_file():
@@ -1046,6 +1058,9 @@ def process_file():
         # Get the team config that applies to this request (upload-supplied, Onshape, or
         # defaults), bound to the selected machine so its full settings apply.
         team_config = _active_team_config(machine_id)
+        if not is_aluminum_tube:
+            team_config = team_config.with_job_switches(
+                json.loads(request.form.get('switches') or '{}'))
         try:
             tool_diameter, tool_number = resolve_tool(
                 team_config, machine_id, request.form.get('tool_number'), tool_diameter)
@@ -1152,9 +1167,7 @@ def process_file():
                 }), 500
 
             # Write G-code to file
-            output_path = os.path.join(OUTPUT_FOLDER, result.filename)
-            with open(output_path, 'w') as f:
-                f.write(result.gcode)
+            output_path = _write_program(result)
 
             log(f"✅ Output file created: {os.path.getsize(output_path)} bytes")
             log(f"📄 Output file: {output_path}")
@@ -1248,6 +1261,7 @@ def process_job():
       - file_0, file_1, ... : one DXF per distinct part
       - job : JSON {material, tool_diameter, thickness, tab_spacing, machine_id,
                     stock:{width,height}, name,
+                    switches:{tabs,remove_tabs,screw_pause} (optional, this job only),
                     parts:[{file_index, name, place_x, place_y, rotation}]}
       - timestamp : client-local timestamp string
 
@@ -1306,7 +1320,7 @@ def process_job():
             f.save(p)
             saved_paths[idx] = p
 
-        team_config = _active_team_config(machine_id)
+        team_config = _active_team_config(machine_id).with_job_switches(job.get('switches'))
         try:
             tool_diameter, tool_number = resolve_tool(
                 team_config, machine_id, job.get('tool_number'), tool_diameter)
@@ -1407,9 +1421,7 @@ def process_job():
                                     timestamp=timestamp_str or None,
                                     suggested_filename=job.get('name', 'job'))
 
-        output_path = os.path.join(OUTPUT_FOLDER, result.filename)
-        with open(output_path, 'w') as fh:
-            fh.write(result.gcode)
+        output_path = _write_program(result)
         output_token = file_token_manager.register_file(output_path, result.filename)
 
         log(f"[JOB] assembled {result.stats['num_parts']} parts, "
