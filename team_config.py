@@ -9,7 +9,7 @@ is missing or incomplete.
 import copy
 import re
 import yaml
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 
 # =============================================================================
@@ -281,6 +281,9 @@ class TeamConfig:
         if config_data is None:
             config_data = {}
 
+        # True when no team config was supplied, so every setting is a built-in default.
+        self.is_default = not config_data
+
         # Normalize to v2 structure internally for consistent API. Deep-copy first so we
         # never mutate the caller's dict (e.g. the session config), then convert any
         # unit-string length values (e.g. "4mm") to inch floats so all downstream readers
@@ -294,6 +297,9 @@ class TeamConfig:
         # materials honored the selection, so a second machine's tabs/pockets/z_reference/
         # park/coolant blocks were silently ignored.
         self._active_machine_id = machine_id
+
+        # Choices made in the app for one program only. See with_job_switches().
+        self._job_switches: Dict[str, bool] = {}
 
     def _normalize_to_v2(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -454,6 +460,46 @@ class TeamConfig:
         bound._active_machine_id = machine_id
         return bound
 
+    # Settings the operator may change for one program, and the config value behind each.
+    # Short on purpose: limits and safe moves must never be added here. Parking is only the
+    # trip to the park spot: the full Z raise before moving XY stays on either way.
+    JOB_SWITCHES = {
+        'tabs': ('machining', 'tabs', 'enabled'),
+        'remove_tabs': ('machining', 'tabs', 'remove_tabs'),
+        'screw_pause': ('machining', 'fixturing', 'pause_before_perimeter'),
+        'parking': ('machine', 'park_position'),  # on if there is a usable position
+    }
+
+    def with_job_switches(self, switches: Optional[Dict[str, bool]]) -> 'TeamConfig':
+        """Return a copy of this config with some JOB_SWITCHES changed for one program.
+
+        The config data itself is shared and never modified. Raises ValueError for anything
+        but a known switch set to true or false.
+        """
+        switches = {} if switches is None else switches
+        if not isinstance(switches, dict):
+            raise ValueError('switches must be an object')
+        for key, on in switches.items():
+            if key not in self.JOB_SWITCHES or not isinstance(on, bool):
+                raise ValueError(f'unknown switch or value: {key}={on!r}')
+        bound = copy.copy(self)
+        bound._job_switches = dict(switches)
+        return bound
+
+    def _switch(self, key: str) -> bool:
+        if key in self._job_switches:
+            return self._job_switches[key]
+        return self._configured_switch(key)
+
+    def _configured_switch(self, key: str) -> bool:
+        if key == 'parking':
+            return self.configured_park_position is not None
+        return self._get(*self.JOB_SWITCHES[key])
+
+    def switch_changed(self, key: str) -> bool:
+        """Whether this job's switch differs from what the config says."""
+        return bool(self._switch(key)) != bool(self._configured_switch(key))
+
     def get_machine_config(self, machine_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Get config for a specific machine.
@@ -491,8 +537,12 @@ class TeamConfig:
 
     @property
     def machine_name(self) -> str:
-        """Machine model name"""
-        return self._get('machine', 'name')
+        """Machine model name: `machine.name`, else the machine's own display `name` (where
+        the v2 template puts it), else the default."""
+        config = self.get_machine_config()
+        nested = (config.get('machine') or {}).get('name')
+        display = None if self.is_default else config.get('name')
+        return nested or display or self._get('machine', 'name')
 
     @property
     def machine_manufacturer(self) -> str:
@@ -521,10 +571,17 @@ class TeamConfig:
 
     @property
     def park_position(self):
+        """The park position this job uses: the configured one, or None if the config has
+        none or the operator switched parking off for this job."""
+        return self.configured_park_position if self._switch('parking') else None
+
+    @property
+    def configured_park_position(self):
         """Optional machine-coordinate park as (x, y, z), or None if not configured.
 
         Only when this is set does the post-processor emit the G53 machine-coordinate
-        park (raise Z, move gantry to a fixed spot). Absent -> no G53 anywhere, so the
+        park (raise Z, move gantry to a fixed spot). Absent, and with no tool library ->
+        no G53 anywhere, so the
         output stays portable across controllers (GRBL/Easel/WinCNC)."""
         x = self._get('machine', 'park_position', 'x')
         y = self._get('machine', 'park_position', 'y')
@@ -608,17 +665,17 @@ class TeamConfig:
     @property
     def tabs_enabled(self) -> bool:
         """Whether tabs are enabled for perimeter cutting"""
-        return self._get('machining', 'tabs', 'enabled')
+        return self._switch('tabs')
 
     @property
     def remove_tabs(self) -> bool:
         """Whether to automatically remove tabs at end of job"""
-        return self._get('machining', 'tabs', 'remove_tabs')
+        return self._switch('remove_tabs')
 
     @property
     def pause_before_perimeter(self) -> bool:
         """Whether to pause before cutting perimeter (for screw fixturing)"""
-        return self._get('machining', 'fixturing', 'pause_before_perimeter')
+        return self._switch('screw_pause')
 
     @property
     def hole_detection_tolerance(self) -> float:
@@ -645,10 +702,104 @@ class TeamConfig:
                 return value
         return TEAM_6238_DEFAULTS['machining']['default_tool']['diameter']
 
+    # ------------------------------------------------------------------------
+    # Tool library (optional, per machine). Lets a machine with a tool table or an
+    # automatic tool changer (e.g. Tormach PathPilot) get "T<n> M6" + "G43 H<n>" at the
+    # start of every program. Without a `tools:` list nothing changes: the UI keeps its
+    # free-text diameter box and no T/M6/G43 is emitted (GRBL/Carbide reject M6).
+    # ------------------------------------------------------------------------
+
+    MAX_TOOL_NUMBER = 9999
+    MAX_TOOL_DIAMETER_IN = 2.0
+
+    @staticmethod
+    def _parse_tool_number(value) -> Optional[int]:
+        """A tool number as a whole number 1..MAX_TOOL_NUMBER, or None if it isn't one."""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not number.is_integer() or not (1 <= number <= TeamConfig.MAX_TOOL_NUMBER):
+            return None
+        return int(number)
+
+    def get_tools(self, machine_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The machine's tool library as a list of
+        {'number': int, 'name': str, 'diameter': float inches, 'diameter_text': str},
+        in config order. Entries with a bad number or diameter, and repeats of a number
+        already listed, are skipped so one typo can't take the whole list down."""
+        # Same two places default_tool lives: the machine entry's top level (v2 docs and
+        # template) or nested under `machining` (the single-machine v1 template).
+        machine_config = self.get_machine_config(machine_id)
+        raw = machine_config.get('tools')
+        if raw is None:
+            raw = (machine_config.get('machining') or {}).get('tools')
+        if not isinstance(raw, list):
+            return []
+        tools, seen = [], set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            number = self._parse_tool_number(entry.get('number'))
+            raw_dia = entry.get('diameter')
+            diameter = parse_length(raw_dia)
+            if (number is None or number in seen or diameter is None
+                    or not (0 < diameter <= self.MAX_TOOL_DIAMETER_IN)):
+                continue
+            seen.add(number)
+            text = raw_dia if isinstance(raw_dia, str) else f'{raw_dia}"'
+            name = entry.get('name')
+            tools.append({
+                'number': number,
+                'name': str(name) if name else f'T{number}',
+                'diameter': diameter,
+                'diameter_text': text,
+            })
+        return tools
+
+    def get_tool(self, number, machine_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The library entry with this tool number, or None."""
+        wanted = self._parse_tool_number(number)
+        if wanted is None:
+            return None
+        for tool in self.get_tools(machine_id):
+            if tool['number'] == wanted:
+                return tool
+        return None
+
+    def default_library_tool(self, machine_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The tool the picker starts on: default_tool.tool_number if it is in the library,
+        else the first tool listed. None when the machine has no tool library."""
+        tools = self.get_tools(machine_id)
+        if not tools:
+            return None
+        machine_config = self.get_machine_config(machine_id)
+        for path in (('default_tool', 'tool_number'), ('machining', 'default_tool', 'tool_number')):
+            value = machine_config
+            for key in path:
+                value = value.get(key) if isinstance(value, dict) else None
+                if value is None:
+                    break
+            tool = self.get_tool(value, machine_id) if value is not None else None
+            if tool:
+                return tool
+        return tools[0]
+
+    @property
+    def default_tool_number(self) -> Optional[int]:
+        """Number of the default library tool, or None when there is no tool library."""
+        tool = self.default_library_tool()
+        return tool['number'] if tool else None
+
     @property
     def default_tool_diameter(self) -> float:
         """Default tool diameter in inches - used as UI default. Accepts a unit string
         (e.g. "4mm") or a number; falls back to 4mm if missing or unparseable."""
+        tool = self.default_library_tool()
+        if tool:
+            return tool['diameter']
         parsed = parse_length(self._raw_default_tool_diameter())
         return parsed if parsed and parsed > 0 else DEFAULT_TOOL_DIAMETER_IN
 
@@ -656,6 +807,9 @@ class TeamConfig:
     def default_tool_diameter_text(self) -> str:
         """Default tool diameter as the raw display text (e.g. "4mm"), so the UI can show
         it verbatim instead of a translated inch value. Bare numbers get an inch mark."""
+        tool = self.default_library_tool()
+        if tool:
+            return tool['diameter_text']
         raw = self._raw_default_tool_diameter()
         return raw if isinstance(raw, str) else f'{raw}"'
 
@@ -823,6 +977,10 @@ class TeamConfig:
         # UI to show verbatim (e.g. "4mm"). Falls back to 4mm via TEAM_6238_DEFAULTS.
         raw_tool = self._raw_default_tool_diameter(machine_id)
         tool_in = parse_length(raw_tool)
+        # A tool library's default tool overrides the bare default_tool.diameter.
+        library_default = self.default_library_tool(machine_id)
+        if library_default:
+            raw_tool, tool_in = library_default['diameter_text'], library_default['diameter']
         return {
             'team_number': self.team_number,
             'team_name': self.team_name,
@@ -836,6 +994,8 @@ class TeamConfig:
                 get_machine_setting('integrations', 'google_drive', 'folder_id')),
             'default_tool_diameter': tool_in if (tool_in and tool_in > 0) else DEFAULT_TOOL_DIAMETER_IN,
             'default_tool_diameter_text': raw_tool if isinstance(raw_tool, str) else f'{raw_tool}"',
+            'tools': self.get_tools(machine_id),
+            'default_tool_number': library_default['number'] if library_default else None,
         }
 
     @classmethod
@@ -916,7 +1076,7 @@ machine:
     z_max: 8.0
 
   # OPTIONAL end-of-program park in MACHINE coordinates (moves the gantry out of the way
-  # for part access). This is the ONLY thing that puts G53 in the output, so OMIT this
+  # for part access). This puts G53 in the output (so does a tool library), so OMIT this
   # whole block on controllers that don't support G53 (e.g. GRBL/Easel). Machine-specific.
   park_position:
     x: 0.5      # X position when parking (machine coords)
@@ -970,6 +1130,21 @@ machining:
   # Tool parameters (defaults - can be overridden per job)
   default_tool:
     diameter: "4mm"                 # e.g. "4mm", "1/8", or a plain number in inches (0.157)
+    # tool_number: 1                # OPTIONAL: which entry of `tools:` the picker starts on
+
+  # OPTIONAL tool library. List it on a machine with a tool table or an automatic tool
+  # changer (Tormach PathPilot, LinuxCNC, Mach). The setup screen then shows a tool picker
+  # instead of a diameter box, and every program starts with "T<n> M6" and "G43 H<n>",
+  # so the controller loads that tool and applies its measured length before the first
+  # Z move. Measure each tool's length in the controller's tool table first. OMIT this
+  # list on GRBL/Carbide Motion, which reject M6.
+  # tools:
+  #   - number: 1
+  #     name: "1/4 in 2-flute upcut"
+  #     diameter: "1/4"
+  #   - number: 2
+  #     name: "4mm single flute"
+  #     diameter: "4mm"
     # Note: This sets the default in the UI, but user can override for each job
 
 # =============================================================================

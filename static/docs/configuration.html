@@ -257,8 +257,9 @@
         <h3>Park Position (Machine Coordinates) &mdash; optional</h3>
         <p>
             Optionally park the gantry at a fixed machine location at the end of a program for
-            easy part access. This uses <strong>G53 machine coordinates</strong>, and it is the
-            <em>only</em> thing that puts <code>G53</code> in the output:
+            easy part access. This uses <strong>G53 machine coordinates</strong>. Only this and a
+            <code>tools:</code> list put <code>G53</code> in the output (with a tool list, programs
+            raise Z to machine <code>Z0</code>, or to the park <code>z</code>, before moving to the part):
         </p>
         <pre><code>park_position:
   x: 0.5       # X position in machine coords

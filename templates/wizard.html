@@ -9,7 +9,9 @@
 <body data-source="{{ source }}">
     <div id="wizard">
         <header id="wiz-header">
-            <div class="brand">PenguinCAM</div>
+            <div class="brand">PenguinCAM
+                <span class="version" title="The version this server is running. Each G-code file names the version that made it.">Version {{ code_version }}</span>
+            </div>
             <!-- Loaded team configuration (so the user can confirm it resolved correctly,
                  even in the Onshape panel). Clickable when we know the config file URL. -->
             <div class="config-info">
@@ -101,7 +103,12 @@
                     <label class="radio"><input type="radio" name="mode" value="tubing"> Tubing — machine both faces of a tube</label>
                 </fieldset>
 
-                <label class="field">
+                <label class="field" id="tool-select-field" hidden>
+                    <span>Tool</span>
+                    <select id="f-tool-select"></select>
+                </label>
+
+                <label class="field" id="tool-text-field">
                     <span>Tool diameter (in or mm)</span>
                     <input type="text" id="f-tool" inputmode="text" autocomplete="off" spellcheck="false"
                            placeholder='e.g. 0.157" or 4mm' value="{{ default_tool_diameter_text }}">
@@ -185,6 +192,12 @@
                 <div id="gen-status" class="hint"></div>
                 <div id="preview-result" hidden>
                     <div id="preview-stats"></div>
+                    <!-- What this program really does, for a check before cutting. The same lines
+                         are at the top of the G-code. A switch makes a new program. -->
+                    <div id="preview-settings">
+                        <h3>Check before cutting</h3>
+                        <dl id="preview-settings-list"></dl>
+                    </div>
                     <div id="viewer-container">
                         <div class="empty-state" id="viewer-empty">G-code preview will appear here</div>
                         <canvas id="gcode-canvas"></canvas>
@@ -219,6 +232,10 @@
                 <div id="preview-notes" class="notes" aria-live="polite" hidden></div>
             </section>
         </main>
+
+        <!-- Setup thickness differs from CAD. Outside the scrolling area, next to the
+             Next and Download buttons, so it is in view on every step. -->
+        <div id="thickness-notice" role="status" hidden></div>
 
         <footer id="wiz-nav">
             <button type="button" id="btn-back" class="btn" disabled>Back</button>
@@ -286,6 +303,7 @@
         bed: { width: {{ machine_x_max|tojson }}, height: {{ machine_y_max|tojson }} },
         machineName: {{ ((machines.get(current_machine_id) or {}).get('name') or 'Machine')|tojson }},
         machines: {{ (machines_info if machines_info is defined else {})|tojson }},
+        currentMachineId: {{ (current_machine_id if current_machine_id is defined else None)|tojson }},
         defaultTool: {{ default_tool_diameter|tojson }},
         defaultToolText: {{ (default_tool_diameter_text if default_tool_diameter_text is defined else '4mm')|tojson }},
         driveEnabled: {{ (drive_enabled if drive_enabled is defined else False)|tojson }},

@@ -1187,7 +1187,7 @@ class OnshapeClient:
                                version_id=None, microversion_id=None):
         """Discover a part's designed stock thickness (height along the reference-face normal)
         by binning its parallel faces by depth - the same derivation 2.5D uses, exposed so the
-        2D path can seed its (still-editable) thickness field. Returns inches, or None if it
+        2D path can compare it with the thickness entered on Setup. Returns inches, or None if it
         can't be determined. Best-effort: callers should tolerate None."""
         depth_bins = self.find_parallel_faces_by_depth(
             document_id, workspace_id, element_id,

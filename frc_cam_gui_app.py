@@ -15,6 +15,7 @@ import tempfile
 import shutil
 import traceback
 from pathlib import Path
+import hashlib
 import json
 import base64
 import secrets
@@ -67,8 +68,11 @@ except ImportError:
 
 # Import postprocessor directly (for API calls instead of subprocess)
 from frc_cam_postprocessor import (
-    FRCPostProcessor, PostProcessorResult, assemble_job_gcode, validate_job_layout,
+    FRCPostProcessor, PostProcessorResult, assemble_job_gcode, check_length_of_cut,
+    validate_job_layout,
 )
+
+from code_version import CODE_VERSION
 
 # Import team config management
 from team_config import TeamConfig, DEFAULT_TOOL_DIAMETER_IN
@@ -198,7 +202,27 @@ else:
     log("✅ File token manager initialized with auto-cleanup thread (1 hour expiry)")
 
 app = Flask(__name__)
+app.jinja_env.globals['code_version'] = CODE_VERSION  # shown at the top of the wizard
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max file size
+
+
+@app.url_defaults
+def _static_file_version(endpoint, values):
+    """Put a hash of the file in every url_for('static') link, so the link changes when the
+    file does.
+
+    Cloudflare tells browsers to keep scripts and styles for hours. Without this, a browser
+    runs the old script with the new page after an update. CODE_VERSION won't do here: it
+    stays the same when someone changes a file without committing it.
+    """
+    if endpoint != 'static' or 'v' in values:
+        return
+    try:
+        content = Path(app.static_folder, values['filename']).read_bytes()
+    except OSError:
+        return  # no such file, so leave the link as it is
+    values['v'] = hashlib.sha256(content).hexdigest()[:12]
+
 
 # Disable Flask/Werkzeug request logging in production (Vercel)
 if os.environ.get('VERCEL'):
@@ -351,6 +375,26 @@ def normalize_material(material):
     if m == 'polycarb':
         return 'polycarbonate'
     return material
+
+def resolve_tool(team_config, machine_id, raw_tool_number, tool_diameter):
+    """Turn the request's tool choice into (tool_diameter_inches, tool_number_or_None).
+
+    Machines without a `tools:` library keep the old behavior: the typed diameter is used
+    and no tool number (so no T/M6/G43) is emitted. A machine WITH a library must name one
+    of its tools; the library's diameter then wins over anything the client sent, so the
+    toolpath offsets always match the tool the program loads. Raises ValueError with a
+    message fit for the user when the choice is missing or unknown."""
+    tools = team_config.get_tools(machine_id)
+    if raw_tool_number in (None, ''):
+        if tools:
+            raise ValueError("This machine has a tool list, so pick a tool from it "
+                             "(reload the page if the tool picker isn't showing).")
+        return tool_diameter, None
+    tool = team_config.get_tool(raw_tool_number, machine_id)
+    if tool is None:
+        raise ValueError(f"Tool {raw_tool_number} isn't in this machine's tool list.")
+    return tool['diameter'], tool['number']
+
 
 @app.after_request
 def _persist_onshape_tokens(response):
@@ -551,6 +595,8 @@ def _app_template_context(force_defaults=False):
             'y_max': md.get('machine_y_max'),
             'tool': md.get('default_tool_diameter'),
             'tool_text': md.get('default_tool_diameter_text'),
+            'tools': md.get('tools') or [],
+            'default_tool_number': md.get('default_tool_number'),
             'materials': [
                 {'id': matid, 'name': m.get('name') or matid}
                 for matid, m in mats.items() if matid != 'aluminum_tube'
@@ -950,6 +996,18 @@ def _detect_tube_dims(dxf_path, rotation):
         return None, None
 
 
+def _write_program(result):
+    """Write a generated program to its own file and return the path.
+
+    The name only has a one-second timestamp, so two programs for the same part could share
+    it. With one path, the later program would replace the one someone is looking at.
+    """
+    path = os.path.join(OUTPUT_FOLDER, f'{secrets.token_hex(8)}_{result.filename}')
+    with open(path, 'w') as f:
+        f.write(result.gcode)
+    return path
+
+
 @app.route('/process', methods=['POST'])
 @limiter.limit("10 per minute")  # Strict limit - CPU intensive operation
 def process_file():
@@ -1023,6 +1081,12 @@ def process_file():
         # Get the team config that applies to this request (upload-supplied, Onshape, or
         # defaults), bound to the selected machine so its full settings apply.
         team_config = _active_team_config(machine_id)
+        team_config = team_config.with_job_switches(json.loads(request.form.get('switches') or '{}'))
+        try:
+            tool_diameter, tool_number = resolve_tool(
+                team_config, machine_id, request.form.get('tool_number'), tool_diameter)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         log(f"📋 Using team config: {team_config}")
         log(f"🔍 DEBUG: TeamConfig internals: team={team_config.team_number}, name={team_config.team_name}")
 
@@ -1041,6 +1105,7 @@ def process_file():
                         config=team_config
                     )
                     face_pp.tube_height = tube_height  # Store for Z-offset calculations
+                    face_pp.tool_number = tool_number  # T/M6/G43 from the tool library, or None
                     face_pp.apply_material_preset(material, machine_id)
                     if user_name:
                         face_pp.user_name = user_name
@@ -1099,6 +1164,7 @@ def process_file():
 
                 # Standard mode specific parameters
                 pp.tab_spacing = tab_spacing
+                pp.tool_number = tool_number  # T/M6/G43 from the tool library, or None
 
                 # Load and process DXF
                 pp.load_dxf(input_path)
@@ -1113,15 +1179,16 @@ def process_file():
                 log(f"❌ Post-processor API failed!")
                 for error in result.errors:
                     log(f"   Error: {error}")
+                if pp.length_of_cut_error:
+                    return jsonify({'error': pp.length_of_cut_error,
+                                    'details': '\n'.join(result.errors)}), 400
                 return jsonify({
                     'error': 'Post-processor failed',
                     'details': '\n'.join(result.errors)
                 }), 500
 
             # Write G-code to file
-            output_path = os.path.join(OUTPUT_FOLDER, result.filename)
-            with open(output_path, 'w') as f:
-                f.write(result.gcode)
+            output_path = _write_program(result)
 
             log(f"✅ Output file created: {os.path.getsize(output_path)} bytes")
             log(f"📄 Output file: {output_path}")
@@ -1174,6 +1241,8 @@ def process_file():
             # taller than the stock being cut). Not failures - the operator just needs to
             # know what changed, since they usually cannot edit the team config themselves.
             'warnings': result.warnings,
+            # What the program really does (depth, tabs, pause, ...), for a check before cutting.
+            'settings': result.settings,
             'parameters': parameters
         }
 
@@ -1213,6 +1282,7 @@ def process_job():
       - file_0, file_1, ... : one DXF per distinct part
       - job : JSON {material, tool_diameter, thickness, tab_spacing, machine_id,
                     stock:{width,height}, name,
+                    switches:{tabs,remove_tabs,screw_pause,parking} (optional, this job only),
                     parts:[{file_index, name, place_x, place_y, rotation}]}
       - timestamp : client-local timestamp string
 
@@ -1242,6 +1312,12 @@ def process_job():
         thickness = float(job.get('thickness', 0.25))
         tab_spacing = float(job.get('tab_spacing', 6.0))
         machine_id = job.get('machine_id')
+
+        # One stock sheet per job, so refuse it once here rather than once per part.
+        length_of_cut_error, length_of_cut_warning = check_length_of_cut(thickness)
+        if length_of_cut_error:
+            return jsonify({'error': length_of_cut_error}), 400
+
         timestamp_str = request.form.get('timestamp', '')
 
         # Stock size (and G54 origin) are derived server-side from the placed parts'
@@ -1265,7 +1341,12 @@ def process_job():
             f.save(p)
             saved_paths[idx] = p
 
-        team_config = _active_team_config(machine_id)
+        team_config = _active_team_config(machine_id).with_job_switches(job.get('switches'))
+        try:
+            tool_diameter, tool_number = resolve_tool(
+                team_config, machine_id, job.get('tool_number'), tool_diameter)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         user_name = session.get('user_name')
         machine_x = team_config.machine_x_max
         machine_y = team_config.machine_y_max
@@ -1276,7 +1357,8 @@ def process_job():
         prepared = []
         placed = []
         gen_errors = []
-        job_warnings = []  # per-part settings adapted to fit; surfaced, never fatal
+        # Per-part settings adapted to fit; surfaced, never fatal.
+        job_warnings = [length_of_cut_warning] if length_of_cut_warning else []
         for i, part in enumerate(parts_spec):
             fidx = part.get('file_index', i)
             if fidx not in saved_paths:
@@ -1295,6 +1377,7 @@ def process_job():
             if user_name:
                 pp.user_name = user_name
             pp.tab_spacing = tab_spacing
+            pp.tool_number = tool_number  # T/M6/G43 from the tool library, or None
             pp.load_dxf(saved_paths[fidx])
             pp.transform_coordinates('bottom-left', rotation,
                                      placement_offset=(place_x, place_y),
@@ -1338,9 +1421,11 @@ def process_job():
                 'place_y': item['place_y'], 'rotation': item['rotation'],
                 'interior': phases['interior'], 'perimeter': phases['perimeter'],
                 'tab_removal': phases['tab_removal'],
+                'perimeter_tabs': phases['perimeter_tabs'],
             })
             for note in getattr(item['pp'], 'warnings', []):
-                job_warnings.append(f"{item['name']}: {note}")
+                if note != length_of_cut_warning:  # already listed once for the whole sheet
+                    job_warnings.append(f"{item['name']}: {note}")
             minx, miny, maxx, maxy = item['bbox']
             response_parts.append({
                 'index': i, 'name': item['name'],
@@ -1357,9 +1442,7 @@ def process_job():
                                     timestamp=timestamp_str or None,
                                     suggested_filename=job.get('name', 'job'))
 
-        output_path = os.path.join(OUTPUT_FOLDER, result.filename)
-        with open(output_path, 'w') as fh:
-            fh.write(result.gcode)
+        output_path = _write_program(result)
         output_token = file_token_manager.register_file(output_path, result.filename)
 
         log(f"[JOB] assembled {result.stats['num_parts']} parts, "
@@ -1379,6 +1462,7 @@ def process_job():
             'stock': {'width': round(stock_w, 4), 'height': round(stock_h, 4)},
             'parts': response_parts,
             'warnings': job_warnings,
+            'settings': result.settings,
         })
 
     except ValueError as e:
@@ -1933,9 +2017,9 @@ def onshape_export_face():
         else:
             dxf_bytes = client.export_face_to_dxf(did, wid, eid, fid, body_id=bid, face_normal=face_normal,
                                                   version_id=vid, microversion_id=mvid)
-            # Seed the (still-editable) 2D thickness field from the part's designed stock
-            # height, reusing the same parallel-face depth discovery 2.5D uses. Best-effort:
-            # on any failure detected_thickness stays None and the UI keeps its default.
+            # Find the part's designed stock height so the UI can warn when it differs from
+            # the thickness on Setup, reusing the parallel-face depth discovery 2.5D uses.
+            # Best-effort: on any failure it stays None and the UI has nothing to compare.
             if face_normal and reference_origin is not None:
                 try:
                     detected_thickness = client.detect_stock_thickness(
@@ -1963,8 +2047,8 @@ def onshape_export_face():
         geo['name'] = name or 'Onshape part'
         geo['success'] = True
         geo['multilayer'] = multilayer
-        # Thickness discovered from the CAD part server-side: authoritative in 2.5D, and a
-        # seed for the editable field in 2D. Pass it back when we found one.
+        # Thickness discovered from the CAD part server-side: authoritative in 2.5D, and
+        # only compared with the Setup thickness otherwise. Pass it back when we found one.
         if detected_thickness:
             geo['thickness'] = detected_thickness
         geo['dxf'] = base64.b64encode(dxf_bytes).decode('ascii')

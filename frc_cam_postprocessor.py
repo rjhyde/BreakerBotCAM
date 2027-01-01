@@ -25,6 +25,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 # Local modules
+from code_version import CODE_VERSION
 from dxf_geometry import entities_to_closed_paths, polygon_from_path, sample_spline
 from gcode_hygiene import finalize_gcode
 from team_config import TeamConfig
@@ -39,6 +40,9 @@ class PostProcessorResult:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     stats: Dict[str, Any] = field(default_factory=dict)
+    # Key settings this program really uses, as {'label', 'value', 'alert'} dicts. The same
+    # list is written into the G-code header - see _add_key_settings.
+    settings: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self):
         """Convert to dictionary for JSON serialization"""
@@ -48,7 +52,8 @@ class PostProcessorResult:
             'filename': self.filename,
             'errors': self.errors,
             'warnings': self.warnings,
-            'stats': self.stats
+            'stats': self.stats,
+            'settings': self.settings
         }
 
 
@@ -60,6 +65,34 @@ TAB_HEIGHT_MAX_FRACTION = 2.0 / 3.0
 # Ceiling on the skipped toolpath per tab as a fraction of that tab's share of the contour,
 # so the cut between two tabs is never shorter than a tab itself.
 TAB_WIDTH_MAX_PITCH_FRACTION = 0.5
+
+# Length-of-cut (LOC) limits, in inches. Every tool is assumed to have at least
+# ASSUMED_MIN_LOC of flute. Stock thicker than that is refused: the shank would rub or hit
+# the top of the cut, and more passes don't help because the last one is still full depth.
+# Above LOC_CHECK_DEPTH the job runs, with a note telling the operator to check the tool.
+ASSUMED_MIN_LOC = 0.5
+LOC_CHECK_DEPTH = 0.375
+# CAD-derived thicknesses carry float noise (0.5650003"), so stock drawn at exactly a limit
+# must not trip it.
+LOC_TOLERANCE = 0.001
+
+
+def check_length_of_cut(depth: float, what: str = 'Stock thickness') -> tuple[Optional[str], Optional[str]]:
+    """Compare a stock thickness (inches) with the LOC limits above.
+
+    `depth` is the material the flutes must span. The small overcut below it (spoilboard,
+    tube half-height margin) is deliberately not counted, so 0.5" stock is allowed.
+
+    Returns (error, warning); at most one is set.
+    """
+    if depth > ASSUMED_MIN_LOC + LOC_TOLERANCE:
+        return (f'{what} is {depth:.3f}", over the {ASSUMED_MIN_LOC:g}" limit. Tools '
+                f'are only assumed to have {ASSUMED_MIN_LOC:g}" length of cut, LOC, so no '
+                f'G-code was generated.'), None
+    if depth > LOC_CHECK_DEPTH + LOC_TOLERANCE:
+        return None, (f'{what} is {depth:.3f}". Before running, check your tool length of '
+                      f'cut, LOC, to confirm it can cut the full depth.')
+    return None, None
 
 
 # Material presets based on team 6238 feeds/speeds document
@@ -124,6 +157,23 @@ def sanitize_gcode_comment(text: str) -> str:
     """
     flattened = text.replace('(', '-').replace(')', '-')
     return flattened.encode('ascii', 'replace').decode('ascii')
+
+
+def lowest_programmed_z(gcode: List[str]) -> Optional[float]:
+    """Lowest work-coordinate Z any move in the program goes to, or None if there is none.
+
+    Read from the finished moves rather than from the configured depth, so it stays true
+    whatever generated them. G53 lines are machine coordinates and are skipped.
+    """
+    lowest = None
+    for line in '\n'.join(gcode).split('\n'):
+        code = re.sub(r'\([^)]*\)', '', line.split(';')[0])
+        if 'G53' in code:
+            continue
+        for word in re.findall(r'Z(-?\d*\.?\d+)', code):
+            z = float(word)
+            lowest = z if lowest is None else min(lowest, z)
+    return lowest
 
 
 def sanitize_filename_base(name: str, fallback: str = "output") -> str:
@@ -243,8 +293,8 @@ class FRCPostProcessor:
         self.tube_facing_params = config.get_tube_facing_params()
 
         # Machine-specific constants from config. park_position is optional (a machine
-        # coordinate tuple or None); when None, no G53 is emitted and the output is
-        # portable across controllers.
+        # coordinate tuple or None). With neither this nor a tool number, no G53 is emitted
+        # and the output is portable across controllers (see _machine_safe_z).
         self.park_position = config.park_position  # (x, y, z) machine coords, or None
         self.safe_clearance_height = config.safe_clearance_height  # configured G54 ceiling, or None
         # Work coordinate system for tube ops. 'G54' (default) = operator zeros G54 to the
@@ -258,6 +308,10 @@ class FRCPostProcessor:
         self.machine_name = config.machine_name  # Machine name
         self.machine_controller = config.machine_controller  # Controller type
         self.machine_coolant = config.machine_coolant  # Coolant type
+        # Optional tool number for "T<n> M6" + "G43 H<n>" at program start. None (default)
+        # emits neither. Set by the caller from the machine's tool library (see
+        # TeamConfig.get_tools), never guessed here, so it always matches tool_diameter.
+        self.tool_number = None
 
         # Helix entry radius multiplier (applied to tool diameter)
         # Overridden by material presets
@@ -266,6 +320,12 @@ class FRCPostProcessor:
         # Error tracking
         self.errors = []  # Collect validation errors during processing
         self.warnings = []  # Non-fatal notes about settings adapted to fit this part
+        # (width, height) of the tabs on the outside cut once it has been generated, after any
+        # clamping to fit the part; None if it has no tabs.
+        self.perimeter_tabs = None
+        self._planned_tabs = None  # Same, for whichever contour was planned last
+        self.length_of_cut_error = None  # Set when the stock is too thick for the tool
+        self.length_of_cut_warning = None  # Set when the operator should check the tool's LOC
 
     def apply_material_preset(self, material: str, machine_id: Optional[str] = None):
         """
@@ -405,6 +465,166 @@ class FRCPostProcessor:
         print(f"  ⚠️  NOTE: {warning_msg}")
         self.warnings.append(warning_msg)
 
+    def _check_length_of_cut(self, tube_end_height: Optional[float] = None):
+        """Record an error or warning if this job is too deep for the assumed tool LOC.
+
+        Plates are checked on stock thickness. On tubing `material_thickness` is the wall,
+        which is all the face pattern cuts through; squaring the end or cutting to length
+        mills down half the tube height from each side, so those callers pass
+        `tube_end_height` and the deeper of the two is checked.
+        """
+        to_inches = 1 / 25.4 if self.units == 'mm' else 1.0
+        depth, what = self.material_thickness * to_inches, 'Stock thickness'
+        if tube_end_height is not None and tube_end_height / 2 > self.material_thickness:
+            depth, what = tube_end_height / 2 * to_inches, 'Tube end cut depth, half the tube height,'
+        self.length_of_cut_error, self.length_of_cut_warning = check_length_of_cut(depth, what)
+        if self.length_of_cut_error:
+            self._add_error(self.length_of_cut_error)
+        if self.length_of_cut_warning:
+            self._add_warning(self.length_of_cut_warning)
+
+    def _length_of_cut_header_comment(self) -> List[str]:
+        """The LOC warning as a header comment. The general NOTES block lands after M30,
+        which is too late for something to check before pressing Cycle Start."""
+        if not self.length_of_cut_warning:
+            return []
+        return [f"({sanitize_gcode_comment('WARNING: ' + self.length_of_cut_warning)})"]
+
+    def _describe_tabs(self, perimeter_tabs: List[Optional[Tuple[float, float]]]) -> Tuple[str, bool]:
+        """Say what holds the part(s) during and after the outside cut.
+
+        `perimeter_tabs` has one entry per part with an outside cut (see
+        self.perimeter_tabs). Returns (text, holds), where holds means that every part is
+        still attached by tabs when the program ends.
+        """
+        if not perimeter_tabs:
+            return 'None, this program has no outside cut', True
+        fixtured = 'Only your screws or clamps hold the part'
+        if not self.tabs_enabled:
+            return f'OFF. {fixtured}', False
+        tabs = [t for t in perimeter_tabs if t]
+        if not tabs:
+            return f'NONE, the part is too small for tabs. {fixtured}', False
+        unit = '"' if self.units == 'inch' else ' mm'
+        sizes = {(round(w, 3), round(h, 3)) for w, h in tabs}
+        if len(sizes) == 1:
+            width, height = sizes.pop()
+            text = f'ON, {width:.3f}{unit} wide x {height:.3f}{unit} tall'
+        else:
+            text = 'ON, sizes vary by part'
+        missing = len(perimeter_tabs) - len(tabs)
+        if missing:
+            text += f', but {missing} of {len(perimeter_tabs)} parts too small for tabs'
+        if self.config.remove_tabs:
+            return f'{text}, then CUT OFF at the end. {fixtured} after that', False
+        return f'{text}, left in place at the end', not missing
+
+    def _describe_unheld_parts(self, perimeter_tabs: List[Optional[Tuple[float, float]]]) -> Optional[str]:
+        """Warn when nothing in the program holds a part: no tabs, and no stop for screws."""
+        if not perimeter_tabs or self.pause_before_perimeter:
+            return None
+        total = len(perimeter_tabs)
+        loose = sum(1 for tabs in perimeter_tabs if not tabs)
+        fix = 'Clamp or screw down every part before you press Cycle Start'
+        if loose:
+            what = 'THE PART' if total == 1 else 'THE PARTS' if loose == total else f'{loose} OF {total} PARTS'
+            return f'NOTHING HOLDS {what} during the outside cut, no tabs and no screw pause. {fix}'
+        if self.config.remove_tabs:
+            what = 'THE PART' if total == 1 else 'THE PARTS'
+            return f'NOTHING HOLDS {what} once the tabs are cut off, no screw pause. {fix}'
+        return None
+
+    def _add_key_settings(self, gcode: List[str],
+                          perimeter_tabs: Optional[List[Optional[Tuple[float, float]]]] = None,
+                          tube_height: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Summarize the settings that decide whether a job is safe to start, write them
+        near the top of the finished program, and return them for the app to show.
+
+        Most come from the team config, which the operator may never have seen. Runs on the
+        finished program, so it reports what this job does, not what the YAML asked for.
+        Deliberately short: a full settings dump would hide the lines that matter. Pass
+        `perimeter_tabs` for plates or `tube_height` for tubing.
+        """
+        unit = '"' if self.units == 'inch' else ' mm'
+        settings = []
+        changed = []  # switches the operator set differently from the config
+
+        def add(label, value, alert=False):
+            settings.append({'label': label, 'value': value, 'alert': alert})
+
+        def add_switch(key, label, name):
+            """Let the app offer a switch on the row just added (see with_job_switches)."""
+            settings[-1].setdefault('switches', []).append(
+                {'key': key, 'label': label, 'on': bool(self.config._switch(key))})
+            if self.config.switch_changed(key):
+                changed.append(name)
+
+        unheld = self._describe_unheld_parts(perimeter_tabs or [])
+        if unheld:
+            settings.append({'label': 'WARNING', 'value': unheld, 'alert': True, 'danger': True})
+
+        lowest = lowest_programmed_z(gcode)
+        if lowest is not None:
+            is_tube = tube_height is not None
+            top, what = (tube_height, 'tube') if is_tube else (self.material_top, 'stock')
+            depth = f'Z{lowest:.4f}{unit}, {top - lowest:.4f}{unit} below the top of the {what}'
+            if lowest < 0:
+                depth += f", {-lowest:.4f}{unit} into the {'jig' if is_tube else 'spoilboard'}"
+            add('Max depth', depth)
+        if tube_height is not None:
+            add('Z0 is', 'JIG SURFACE, the bottom of the tube. Check it before running')
+        else:
+            add('Z0 is', 'TOP OF THE SPOILBOARD, not the top of the stock. Check it before running')
+
+        pauses = sum(1 for line in gcode if re.match(r'M0\b', line))
+        stops = f"stops {pauses} time{'' if pauses == 1 else 's'}"
+        if tube_height is not None:
+            add('Pause', f'{stops} for you to flip the tube')
+        else:
+            tabs, holds = self._describe_tabs(perimeter_tabs or [])
+            # Tabs also hold the middle of large holes and pockets that are only outlined.
+            cutouts = sum(1 for line in gcode if line.startswith('(WARNING: Interior pocket contour'))
+            if perimeter_tabs and cutouts and not self.tabs_enabled:
+                tabs += f", and the middle of {cutouts} large cutout{'' if cutouts == 1 else 's'} comes loose"
+            add('Tabs', tabs, alert=not holds)
+            if perimeter_tabs:
+                add_switch('tabs', 'Use tabs', 'tabs')
+                if self.tabs_enabled:
+                    add_switch('remove_tabs', 'Cut the tabs off at the end', 'tab removal')
+            if pauses:
+                add('Screw pause', f'ON, {stops} for you to add screws')
+            else:
+                add('Screw pause', 'OFF, the program does not stop for you to add screws', alert=not holds)
+            if perimeter_tabs:
+                add_switch('screw_pause', 'Stop for screws before the outside cut', 'screw pause')
+
+        if self.park_position:
+            x, y, _ = self.park_position
+            add('Parking', f'ON, moves to machine X{x:g} Y{y:g} at pauses and at the end')
+        else:
+            add('Parking', 'OFF, the spindle stays over the work at pauses and at the end')
+
+        if self.config.configured_park_position:
+            add_switch('parking', 'Park at pauses and at the end', 'parking')
+
+        add('Coolant', f'{self.machine_coolant}, ON' if self._coolant_on_gcode() else 'OFF')
+
+        if self.config.is_default:
+            source = 'DEFAULTS, no team config is loaded'
+        else:
+            source = f'{self.team_name} config, Team {self.team_number}, {self.machine_name}'
+        if changed:
+            source += f". CHANGED for this job only: {', '.join(changed)}"
+        add('Settings from', source, alert=self.config.is_default)
+        # Kept in the file as a record. The app shows 'card' instead, and skips an empty one.
+        settings[-1]['card'] = 'DEFAULTS, no team config is loaded' if self.config.is_default else ''
+
+        # Before the first blank line, i.e. right under the title block.
+        at = next(i for i, line in enumerate(gcode) if line in ('', '( )'))
+        gcode[at:at] = ['', '(===== CHECK BEFORE CUTTING =====)'] + [
+            f"({sanitize_gcode_comment(s['label'].upper() + ': ' + s['value'])})" for s in settings]
+        return settings
+
     def _generate_pause_and_park_gcode(self, title: str, instructions: List[str],
                                        safe_z: float = None) -> List[str]:
         """
@@ -418,6 +638,9 @@ class FRCPostProcessor:
         5. Pauses program (M0) waiting for operator to press CYCLE START
         6. Restarts spindle and air blast after CYCLE START
         7. Dwells for spindle spin-up
+
+        On machines with G53 (see _raise_z_gcode), step 6 first raises Z fully, so the
+        next move must be XY.
 
         Args:
             title: Title for the pause section (e.g., "PAUSE FOR TUBE FLIP")
@@ -448,6 +671,7 @@ class FRCPostProcessor:
         gcode.append('')
         gcode.append('( === RESTART AFTER PAUSE === )')
         gcode.append('G90  ; Ensure absolute positioning mode')
+        gcode.extend(self._raise_z_gcode())
         gcode.append(f'S{self.spindle_speed} M3  ; Spindle on')
         coolant_on = self._coolant_on_gcode()
         if coolant_on:
@@ -1508,6 +1732,8 @@ class FRCPostProcessor:
         Returns:
             PostProcessorResult with gcode string and stats
         """
+        self._check_length_of_cut()
+
         # Check for validation errors first
         if self.errors:
             print(f"\n❌ Cannot generate G-code: {len(self.errors)} validation error(s) found")
@@ -1576,6 +1802,11 @@ class FRCPostProcessor:
                 errors=self.errors.copy()
             )
 
+        settings = []
+        if include_header_footer:
+            settings = self._add_key_settings(
+                gcode, perimeter_tabs=[self.perimeter_tabs] if self.perimeter else [])
+
         # Calculate estimated cycle time
         time_estimate = self._estimate_cycle_time(gcode)
 
@@ -1593,6 +1824,7 @@ class FRCPostProcessor:
             gcode=finalize_gcode(gcode),
             filename=filename,
             warnings=warnings + self.warnings,
+            settings=settings,
             stats={
                 'num_holes': len(self.holes) if hasattr(self, 'holes') else 0,
                 'num_pockets': len(self.pockets) if hasattr(self, 'pockets') else 0,
@@ -1619,10 +1851,13 @@ class FRCPostProcessor:
         single-layer part (multi-part jobs are 2D standard mode; 2.5D is single-part).
 
         Returns a dict:
-            {'interior': [str], 'perimeter': [str], 'tab_removal': [str], 'errors': [str]}
+            {'interior': [str], 'perimeter': [str], 'tab_removal': [str], 'errors': [str],
+             'perimeter_tabs': (width, height) or None}
         Coordinates are already in absolute job space (transform_coordinates applied the
         placement offset), so phases from different parts can be freely interleaved.
         """
+        self._check_length_of_cut()
+
         # Fail fast on pre-existing validation errors (same guard as generate_gcode).
         if self.errors:
             return {'interior': [], 'perimeter': [], 'tab_removal': [],
@@ -1659,13 +1894,14 @@ class FRCPostProcessor:
             tab_removal = self._generate_tab_removal_gcode(self._deferred_tab_positions)
 
         return {'interior': interior, 'perimeter': perimeter,
-                'tab_removal': tab_removal, 'errors': list(self.errors)}
+                'tab_removal': tab_removal, 'errors': list(self.errors),
+                'perimeter_tabs': self.perimeter_tabs}
 
     # ---- Portability helpers: work-coordinate safe moves + optional coolant/park -------
     # Everything below emits G54 work-coordinate G-code by default. Machine-coordinate
-    # (G53) motion appears ONLY when a park_position is configured, and coolant M-codes
-    # ONLY when a coolant type is configured - so the default output runs on GRBL, Easel,
-    # WinCNC, Mach, etc.
+    # (G53) motion appears ONLY when a park_position is configured or the program changes
+    # tools (see _machine_safe_z), and coolant M-codes ONLY when a coolant type is
+    # configured - so the default output runs on GRBL, Easel, WinCNC, Mach, etc.
 
     def _modal_setup_gcode(self):
         """The modal state every program opens with, one code per line.
@@ -1694,6 +1930,49 @@ class FRCPostProcessor:
             'G49  ; Tool length comp cancel',
             'G90  ; Absolute positioning',
         ]
+
+    def _tool_change_gcode(self) -> List[str]:
+        """Tool change + tool length compensation, ONLY when a tool number is configured.
+
+        Must come after _modal_setup_gcode (which cancels length comp with G49) and before
+        the first Z move, so the controller applies the measured tool length to every Z in
+        the program. Returns [] otherwise: GRBL and Carbide Motion reject M6, so the
+        default output stays portable."""
+        if not self.tool_number:
+            return []
+        n = self.tool_number
+        return [
+            f'T{n} M6  ; Tool change to tool {n}',
+            f'G43 H{n}  ; Tool length compensation from tool table entry {n}',
+        ]
+
+    def _machine_safe_z(self) -> Optional[float]:
+        """Machine-coordinate Z that clears everything, or None if we can't rely on G53.
+
+        GRBL-type controllers mishandle G53, so it is only used where the config already
+        shows the controller is a full one: a park_position (which is G53 itself, and says
+        which Z is safe) or a tool from the tool library (T/M6/G43, which GRBL rejects).
+        Without a park Z, machine Z0 is the top of travel, as on Tormach PathPilot."""
+        # Even with parking switched off for this job: the last program may have ended parked,
+        # so this one can still start over the park spot.
+        if self.config.configured_park_position:
+            return self.config.configured_park_position[2]
+        return 0.0 if self.tool_number else None
+
+    def _raise_z_gcode(self) -> List[str]:
+        """Raise Z fully before the first XY move after a tool change or a pause.
+
+        There the spindle can be anywhere: over the tool rack, the tool setter or the park
+        spot, or still low from zeroing when M6 finds the tool already loaded. Going to the
+        work-coordinate safe height first could lower the tool onto whatever is below it,
+        and moving XY first could drag it through a clamp. So: Z up, then XY, then Z down
+        over the cut. When this returns lines, the caller must NOT emit a work-coordinate
+        Z move until after an XY move. Returns [] when _machine_safe_z() is None, and those
+        machines keep the portable order, work-coordinate safe Z first."""
+        z = self._machine_safe_z()
+        if z is None:
+            return []
+        return [f'G53 G0 Z{z:.4f}  ; Raise Z fully before any XY move']
 
     def _safe_z(self) -> float:
         """Work-coordinate (G54) safe retract height above Z=0 (sacrifice board). Uses the
@@ -1797,6 +2076,7 @@ class FRCPostProcessor:
             gcode.append(f"(Generated by: {self.user_name} on {timestamp_display})")
         else:
             gcode.append(f"(Generated on: {timestamp_display})")
+        gcode.append(f"(PenguinCAM version: {CODE_VERSION})")
         gcode.append("")
 
         # Machine info (sanitize to avoid nested parentheses in G-code comments)
@@ -1827,6 +2107,7 @@ class FRCPostProcessor:
             material_info = f"{material_info} thick"
 
         gcode.append(f"(Material: {material_info})")
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f"(Tool: {self.tool_diameter}\" diam Flat End Mill)")
         gcode.append(f"(Spindle: {self.spindle_speed} RPM)")
 
@@ -1842,7 +2123,9 @@ class FRCPostProcessor:
         gcode.append("")
 
         if not is_multilayer:
-            # Z-axis info (only for single-layer)
+            # Z-axis info (only for single-layer). Where Z=0 is goes in the summary at the top,
+            # see _add_key_settings.
+            gcode.append(f"(Material top: Z={self.material_top:.4f}\")")
             gcode.append(f"(ZMIN: {self.cut_depth:.4f}\")")
             gcode.append(f"(Retract Z: {self.retract_height:.4f}\")")
             gcode.append("")
@@ -1870,13 +2153,6 @@ class FRCPostProcessor:
             gcode.append("(No straight plunges)")
             gcode.append("")
 
-            gcode.append("(Z-AXIS REFERENCE:)")
-            gcode.append("(  Z=0 is at SACRIFICE BOARD surface)")
-            gcode.append(f"(  Material top: Z={self.material_top:.4f}\")")
-            gcode.append(f"(  Cuts {self.sacrifice_board_depth:.4f}\" into sacrifice board)")
-            gcode.append("(  ** VERIFY Z-ZERO BEFORE RUNNING **)")
-            gcode.append("")
-
         # Modal G-code setup, one code per line (see _modal_setup_gcode)
         gcode.extend(self._modal_setup_gcode())
 
@@ -1885,6 +2161,9 @@ class FRCPostProcessor:
             gcode.append("G20  ; Inches")
         else:
             gcode.append("G21  ; Millimeters")
+        gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
 
         gcode.append("")
 
@@ -1900,10 +2179,12 @@ class FRCPostProcessor:
         gcode.append("G54  ; " + ("Work coordinate system" if is_multilayer else "Use work coordinate system 1"))
         gcode.append("")
 
-        # Initial positioning: retract to a safe height in WORK coordinates (G54) so this
-        # is portable across controllers - no G53 machine move (which assumes machine Z=0
-        # is a safe high position, an assumption that breaks on GRBL/Easel/WinCNC).
-        gcode.append(f"G0 Z{self._safe_z():.4f}  ; Safe Z clearance")
+        # Initial positioning. If Z was raised with G53 above, it stays up until the first
+        # feature is under the tool. Otherwise retract to a safe height in WORK coordinates
+        # (G54), which is portable: G53 assumes machine Z=0 is a safe high position, and that
+        # breaks on GRBL/Easel/WinCNC.
+        if not raise_z:
+            gcode.append(f"G0 Z{self._safe_z():.4f}  ; Safe Z clearance")
         gcode.append("G0 X0 Y0  ; " + ("Origin" if is_multilayer else "Rapid to work origin"))
         gcode.append("")
 
@@ -2649,6 +2930,9 @@ class FRCPostProcessor:
         # Footer
         gcode.extend(self._generate_gcode_footer())
 
+        settings = self._add_key_settings(
+            gcode, perimeter_tabs=[self.perimeter_tabs] if self.perimeter else [])
+
         # Calculate estimated cycle time
         time_estimate = self._estimate_cycle_time(gcode)
 
@@ -2672,6 +2956,7 @@ class FRCPostProcessor:
             gcode=finalize_gcode(gcode),
             filename=filename,
             warnings=warnings + self.warnings,
+            settings=settings,
             stats={
                 'num_holes': total_holes,
                 'num_pockets': total_pockets,
@@ -3908,6 +4193,7 @@ class FRCPostProcessor:
                          f"{keepout:.2f}\" ramp-in, so they sit after the ramp rather than "
                          f"evenly around the loop)")
 
+        self._planned_tabs = (zone_width - self.tool_diameter, tab_z)
         return tab_z, [(c - half_w, c + half_w) for c in centers]
 
     def _generate_contour_gcode(self,
@@ -4050,7 +4336,7 @@ class FRCPostProcessor:
             ramp_points = []
             current_ramp_dist = 0
             current_z = ramp_start_height
-            ramp_end_segment = 0  # Track which segment the ramp ends on
+            next_vertex = 0  # First contour vertex the full-depth lap heads for after the ramp
 
             for i in range(len(offset_points)):
                 p1 = offset_points[i]
@@ -4065,7 +4351,7 @@ class FRCPostProcessor:
                     z_at_end = ramp_start_height - (current_ramp_dist + seg_len) / ramp_distance * ramp_depth
                     ramp_points.append((p2[0], p2[1], z_at_end))
                     current_ramp_dist += seg_len
-                    ramp_end_segment = i + 1  # Ramp ends at the end of this segment
+                    next_vertex = i + 1  # Ramp has reached this vertex
                 else:
                     # Partial segment - ramp ends partway through
                     remaining_ramp = ramp_distance - current_ramp_dist
@@ -4074,7 +4360,7 @@ class FRCPostProcessor:
                     final_y = p1[1] + t * (p2[1] - p1[1])
                     ramp_points.append((final_x, final_y, pass_cut_depth))
                     current_ramp_dist = ramp_distance
-                    ramp_end_segment = i  # Ramp ends partway through this segment
+                    next_vertex = i + 1  # Ramp ends partway to this vertex
                     break
 
             # Execute ramp moves using ramp feed rate
@@ -4132,10 +4418,13 @@ class FRCPostProcessor:
             # the old straight-line behavior.
             tab_waypoints_by_idx = {}  # tab_idx -> [(x, y), (x, y), ...]
 
-            # Create perimeter points list starting from where ramp ended
-            # Continue from ramp_end_segment to end, then wrap around to start
-            remaining_points = offset_points[ramp_end_segment:] + offset_points[:ramp_end_segment]
-            remaining_lengths = segment_lengths[ramp_end_segment:] + segment_lengths[:ramp_end_segment]
+            # One full lap at depth that starts AND ends exactly where the ramp ended. It must
+            # not restart from the beginning of the segment the ramp ended in: that backs the
+            # cutter up at full depth, through any tab just past the ramp, and leaves
+            # current_distance out of step with the real position for every tab after it.
+            ramp_end = ramp_points[-1][:2] if ramp_points else offset_points[0]
+            lap_points = ([ramp_end] + offset_points[next_vertex:]
+                          + offset_points[:next_vertex] + [ramp_end])
 
             # Helper function to process a segment with tab checking
             def process_segment(p1, p2, seg_start_dist, seg_length):
@@ -4229,25 +4518,11 @@ class FRCPostProcessor:
                         # Normal cutting move (at cut depth)
                         gcode.append(f"G1 X{end_x:.4f} Y{end_y:.4f} F{self.feed_rate}")
 
-            # Process all segments from where ramp ended to closing
-            for i in range(len(remaining_points) - 1):
-                p1 = remaining_points[i]
-                p2 = remaining_points[i + 1]
-                seg_length = remaining_lengths[i]
-
+            # Zero-length segments (ramp ended exactly on a vertex) are skipped
+            for p1, p2 in zip(lap_points, lap_points[1:]):
+                seg_length = self._distance_2d(p1, p2)
                 process_segment(p1, p2, current_distance, seg_length)
                 current_distance += seg_length
-
-            # Close the perimeter by returning to where ramp ended
-            if ramp_points:
-                ramp_end_x, ramp_end_y, _ = ramp_points[-1]
-                last_point = remaining_points[-1]
-
-                # Calculate closing segment
-                closing_length = self._distance_2d((ramp_end_x, ramp_end_y), last_point)
-
-                # Process closing segment
-                process_segment(last_point, (ramp_end_x, ramp_end_y), current_distance, closing_length)
 
             # Store tab positions from final pass for removal
             if is_final_pass:
@@ -4341,7 +4616,8 @@ class FRCPostProcessor:
         Supports multi-pass cutting for thick materials based on max_slotting_depth.
         Tabs are only cut on the final pass.
         """
-        return self._generate_contour_gcode(
+        self._planned_tabs = None
+        gcode = self._generate_contour_gcode(
             contour_points=perimeter_points,
             contour_type="perimeter",
             offset_direction=+1,  # Outward offset
@@ -4349,6 +4625,8 @@ class FRCPostProcessor:
             remove_tabs_at_end=self.config.remove_tabs,  # Config-based tab removal
             defer_tab_removal=defer_tab_removal
         )
+        self.perimeter_tabs = self._planned_tabs
+        return gcode
 
     def _generate_pocket_contour_gcode(self, pocket_points: List[Tuple[float, float]]) -> List[str]:
         """Generate G-code for pocket contour (outline only) with tabs
@@ -4752,6 +5030,10 @@ class FRCPostProcessor:
         # Parse tube dimensions
         tube_width, tube_height = self._parse_tube_size(tube_size)
 
+        self._check_length_of_cut(tube_end_height=tube_height)
+        if self.errors:
+            return PostProcessorResult(success=False, errors=self.errors.copy())
+
         # Calculate toolpath parameters
         tool_radius = self.tool_diameter / 2.0
         stepover = self.tool_diameter * 0.4  # 40% stepover for roughing
@@ -4789,7 +5071,9 @@ class FRCPostProcessor:
         # === HEADER ===
         gcode.append('( PENGUINCAM TUBE FACING OPERATION )')
         gcode.append(f'( Generated: {timestamp_display} )')
+        gcode.append(f'( PenguinCAM version: {CODE_VERSION} )')
         gcode.append(f'( Tube size: {tube_size} )')
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f'( Tool: {self.tool_diameter:.3f}" end mill )')
         gcode.append('( )')
         gcode.append('( SETUP INSTRUCTIONS: )')
@@ -4804,6 +5088,9 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -4815,14 +5102,15 @@ class FRCPostProcessor:
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
 
-        # Safe height above the tube, in work coordinates (portable - no G53).
+        # Safe height above the tube, in work coordinates.
         tube_safe_z = tube_height + 0.25
 
         # === PHASE 1: FACE FIRST HALF ===
         gcode.append('( === PHASE 1: FACE FIRST HALF === )')
         gcode.append('( Face from Y=-0.125 to Y=+0.125 )')
         gcode.append('')
-        gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
+        if not raise_z:  # else Z is already fully up, and comes down over the cut
+            gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
         gcode.append('G0 X0 Y0  ; Rapid to work origin')
         gcode.append('')
 
@@ -4847,7 +5135,8 @@ class FRCPostProcessor:
         gcode.append('( === PHASE 2: FACE SECOND HALF === )')
         gcode.append('( Face from Y=-0.250 to Y=-0.125 )')
         gcode.append('')
-        gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
+        if not raise_z:  # else Z is already fully up, and comes down over the cut
+            gcode.append(f'G0 Z{tube_safe_z:.4f}  ; Safe Z clearance')
         gcode.append('G0 X0 Y0  ; Rapid to work origin')
         gcode.append('')
 
@@ -4872,6 +5161,8 @@ class FRCPostProcessor:
         gcode.extend(self._park_gcode('Park for part access'))  # G53 park only if configured
         gcode.append('M30')
 
+        settings = self._add_key_settings(gcode, tube_height=tube_height)
+
         # Estimate cycle time
         time_estimate = self._estimate_cycle_time(gcode)
 
@@ -4883,7 +5174,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode),
             filename=filename,
-            warnings=[],
+            warnings=self.warnings.copy(),
+            settings=settings,
             stats={
                 'operation': 'tube_facing',
                 'tube_size': tube_size,
@@ -4953,6 +5245,9 @@ class FRCPostProcessor:
         Returns:
             PostProcessorResult with gcode string and stats
         """
+        self._check_length_of_cut(
+            tube_end_height=tube_height if (square_end or cut_to_length) else None)
+
         # Check for validation errors first (both faces, in two-face mode).
         combined_errors = list(self.errors)
         if second_face_pp is not None:
@@ -4979,9 +5274,11 @@ class FRCPostProcessor:
         # === HEADER ===
         gcode.append('( PENGUINCAM TUBE PATTERN OPERATION )')
         gcode.append(f'( Generated: {timestamp_display} )')
+        gcode.append(f'( PenguinCAM version: {CODE_VERSION} )')
         if hasattr(self, 'user_name') and self.user_name:
             gcode.append(f'( User: {self.user_name} )')
         gcode.append(f'( Tube height: {tube_height:.3f}" )')
+        gcode.extend(self._length_of_cut_header_comment())
         gcode.append(f'( Tool: {self.tool_diameter:.3f}" end mill )')
         gcode.append(f'( Material: {self.spindle_speed} RPM, {self.feed_rate:.1f} ipm )')
         if two_face:
@@ -5004,6 +5301,9 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._tool_change_gcode())
+        raise_z = self._raise_z_gcode()
+        gcode.extend(raise_z)
         gcode.append('')
         gcode.append('( Spindle )')
         gcode.append(f'S{self.spindle_speed} M3')
@@ -5015,8 +5315,16 @@ class FRCPostProcessor:
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
 
-        # Safe height above the tube, in work coordinates (portable - no G53).
+        # Safe height above the tube, in work coordinates.
         tube_safe_z = tube_height + 0.25
+
+        # From fully up, the first feature should rapid down to the clearance plane rather
+        # than feed the whole way. After the flip, that feature may belong to the second
+        # face's own processor.
+        if raise_z:
+            self._pending_clearance_rapid = True
+            if second_face_pp is not None:
+                second_face_pp._pending_clearance_rapid = True
 
         # Determine tube width for facing operations
         if tube_width is None:
@@ -5159,6 +5467,8 @@ class FRCPostProcessor:
         gcode.extend(self._park_gcode('Park for part access'))  # G53 park only if configured
         gcode.append('M30')
 
+        settings = self._add_key_settings(gcode, tube_height=tube_height)
+
         # Estimate cycle time
         time_estimate = self._estimate_cycle_time(gcode)
 
@@ -5205,7 +5515,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode),
             filename=filename,
-            warnings=[],
+            warnings=self.warnings.copy(),
+            settings=settings,
             stats={
                 'operation': 'tube_pattern',
                 'tube_height': tube_height,
@@ -5401,12 +5712,12 @@ class FRCPostProcessor:
             else:
                 y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube (tube sits on sacrifice board at Z=0)
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 1: before flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}", phase 1, before flip )')
         else:
             # Phase 2: Cut at tube_length + tool radius compensation (no facing offset)
             y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 2: after flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}", phase 2, after flip )')
 
         # For cut to length, the tool's -Y edge defines the kept part boundary
         # (opposite of tube facing where +Y edge defines the face)
@@ -5690,8 +6001,9 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
     Args:
         part_jobs: ordered list of dicts:
             {'name': str, 'place_x': float, 'place_y': float, 'rotation': float,
-             'interior': [str], 'perimeter': [str], 'tab_removal': [str]}
-            -- the three phase line-lists from FRCPostProcessor.generate_part_phases().
+             'interior': [str], 'perimeter': [str], 'tab_removal': [str],
+             'perimeter_tabs': (width, height) or None}
+            -- the phase line-lists and tab size from FRCPostProcessor.generate_part_phases().
         header_pp: an FRCPostProcessor carrying the shared job parameters (material,
             tool, thickness, spindle, park Z, pause_before_perimeter). Used to build the
             single header/footer, the shared pause, and estimate total cycle time.
@@ -5706,6 +6018,9 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
 
     gcode = header_pp._generate_gcode_header(timestamp, is_job=True, job_part_count=len(part_jobs))
 
+    # True while Z is still fully raised by _raise_z_gcode and no XY move has followed.
+    z_is_up = header_pp._machine_safe_z() is not None
+
     def _part_label(i, pj):
         name = pj.get('name', f'part {i}')
         px = pj.get('place_x', 0.0)
@@ -5718,6 +6033,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
     def _emit_phase(section_title, phase_key):
         """Append every part's body for one phase, each under its part label + safe Z.
         Returns True if any part contributed lines to this phase."""
+        nonlocal z_is_up
         bodies = [(i, pj) for i, pj in enumerate(part_jobs, 1) if pj.get(phase_key)]
         if not bodies:
             return False
@@ -5726,7 +6042,10 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         for i, pj in bodies:
             gcode.append("")
             gcode.append(_part_label(i, pj))
-            gcode.append(f"G0 Z{header_pp._safe_z():.4f}  ; Safe Z between parts")
+            if z_is_up:
+                z_is_up = False  # Fully up from the header or pause: XY first, then down
+            else:
+                gcode.append(f"G0 Z{header_pp._safe_z():.4f}  ; Safe Z between parts")
             gcode.extend(pj[phase_key])
         return True
 
@@ -5745,6 +6064,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
                 'Fixture every part securely before perimeter cutting'
             ]
         ))
+        z_is_up = header_pp._machine_safe_z() is not None
 
     # Phase C: all parts' perimeters (tab removal deferred to phase D).
     _emit_phase("PHASE: PERIMETERS", 'perimeter')
@@ -5753,6 +6073,9 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
     _emit_phase("PHASE: TAB REMOVAL", 'tab_removal')
 
     gcode.extend(header_pp._generate_gcode_footer())
+
+    settings = header_pp._add_key_settings(
+        gcode, perimeter_tabs=[pj['perimeter_tabs'] for pj in part_jobs if pj.get('perimeter')])
 
     # Estimate total cycle time across the whole program and insert into the header. The job
     # header has no Helical/plunge lines after (Operations:), so the block lands at offset 1.
@@ -5765,6 +6088,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         success=True,
         gcode=finalize_gcode(gcode),
         filename=filename,
+        settings=settings,
         stats={
             'num_parts': len(part_jobs),
             'total_lines': len(gcode),
@@ -5815,6 +6139,9 @@ def main():
                        help='How far to cut into sacrifice board in inches (default: 0.02")')
     parser.add_argument('--units', choices=['inch', 'mm'], default='inch',
                        help='Units (default: inch)')
+    parser.add_argument('--tool-number', type=int, default=None,
+                       help='Tool-table number: start the program with T<n> M6 and G43 H<n> '
+                            '(tool change + length comp). Omit for GRBL/Carbide controllers.')
     parser.add_argument('--tab-spacing', type=float, default=6.0,
                        help='Desired spacing between tabs in inches (default: 6.0, minimum 3 tabs)')
     parser.add_argument('--origin-corner', default='bottom-left',
@@ -5844,6 +6171,7 @@ def main():
 
         pp = FRCPostProcessor(args.thickness, args.tool_diameter)
         pp.apply_material_preset('aluminum')  # Tube facing is always aluminum
+        pp.tool_number = args.tool_number
 
         # Call API to generate G-code
         base_name = os.path.splitext(os.path.basename(args.output_gcode))[0]
@@ -5892,6 +6220,7 @@ def main():
         pp.apply_material_preset(args.material)
         if args.user:
             pp.user_name = args.user
+        pp.tool_number = args.tool_number
         if args.spindle_speed != 18000:
             pp.spindle_speed = args.spindle_speed
         if args.feed_rate is not None:
@@ -5969,6 +6298,7 @@ def main():
 
         # Standard mode specific parameters
         pp.tab_spacing = args.tab_spacing
+        pp.tool_number = args.tool_number
         pp.sacrifice_board_depth = args.sacrifice_depth
         pp.cut_depth = -pp.sacrifice_board_depth
 

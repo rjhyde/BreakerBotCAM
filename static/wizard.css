@@ -53,6 +53,7 @@ html, body {
   background: var(--panel);
 }
 .brand { font-weight: 700; letter-spacing: 0.3px; }
+.brand .version { margin-left: 6px; font-size: 11px; font-weight: 400; letter-spacing: 0; color: var(--muted); user-select: text; }
 
 #stepbar {
   display: flex;
@@ -169,6 +170,7 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 /* The explicit display above beats the UA [hidden] rule, so hiding a .radio via
    the hidden attribute needs this (e.g. 2.5D mode is hidden in upload mode). */
 .radio[hidden] { display: none; }
+.field[hidden] { display: none; }
 
 .hint { color: var(--muted); font-size: 12px; }
 
@@ -251,6 +253,15 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 /* Advisory, not a failure - amber rather than red, and it must not read as an error. */
 .notes { color: #d29922; font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
 
+#thickness-notice {
+  padding: 8px 14px;
+  border-top: 2px solid #d29922;
+  background: rgba(210, 153, 34, 0.15);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#thickness-notice strong { font-size: 15px; }
+
 #wiz-nav {
   display: flex;
   justify-content: space-between;
@@ -302,6 +313,18 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 .do-menu li:hover { background: var(--panel-2); }
 
 #preview-stats { margin: 10px 0; color: var(--muted); font-size: 13px; }
+
+#preview-settings { margin: 10px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+#preview-settings h3 { margin: 0 0 6px; font-size: 13px; }
+#preview-settings dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+#preview-settings dt { color: var(--muted); }
+#preview-settings dd { margin: 0; color: var(--ink); }
+#preview-settings .main { font-size: 15px; font-weight: 700; color: var(--ink); }
+#preview-settings dd.alert { color: #d29922; }
+#preview-settings .danger { font-size: 15px; font-weight: 700; color: var(--danger); }
+#preview-settings .switch { display: block; margin: 3px 0; color: var(--ink); cursor: pointer; }
+/* A new program is being made, so everything here is out of date. */
+#preview-result.busy { opacity: 0.35; pointer-events: none; }
 
 .config-info { margin-top: 6px; }
 .config-status { margin: 0; font-size: 12px; color: var(--muted); }

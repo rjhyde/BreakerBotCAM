@@ -25,6 +25,9 @@
     material: 'plywood',
     tool_diameter: parseFloat(CFG.defaultTool) || 0.157,
     tool_diameter_text: CFG.defaultToolText || '4mm',  // user's raw input, shown verbatim (e.g. "4mm")
+    // Tool-library number (machines with a `tools:` list in their config). When set, the
+    // diameter comes from that tool and the program starts with T<n> M6 + G43 H<n>.
+    tool_number: null,
     thickness: 0.25,
     thickness_text: '0.25"',
     tab_spacing: 6.0,
@@ -36,11 +39,12 @@
     // The machine envelope is a read-only constraint; the parts' combined bounding box
     // is the stock (G54 origin = its lower-left).
     machine: { width: CFG.bed.width || 24, height: CFG.bed.height || 24, name: CFG.machineName || 'Machine' },
-    parts: [],            // {id,name,width,height,outline,holes,inner,file,cx,cy,rotation,flipped}
+    parts: [],            // {id,name,width,height,outline,holes,inner,file,cadThickness,cx,cy,rotation,flipped}
     selectedIds: [],
     zoom: 1,
     saveAction: 'download',   // 'download' | 'drive' (final-step action)
-    lastResponse: null,
+    lastResponse: null,       // the program on screen; null while a new one is being made
+    switches: {},             // cut settings changed in the preview, for this program only
   };
   var partSeq = 0;
   var debugEvents = [];
@@ -311,7 +315,7 @@
       chips.push(msel && msel.options[msel.selectedIndex] ? msel.options[msel.selectedIndex].text : state.material);
       chips.push(state.mode === '2.5d' ? '2.5D · thickness from CAD' : (state.thickness_text + ' thick'));
     }
-    chips.push('⌀ ' + state.tool_diameter_text + ' tool');
+    chips.push((state.tool_number != null ? 'T' + state.tool_number + ' ' : '') + '⌀ ' + state.tool_diameter_text + ' tool');
     if (state.mode === 'tubing') {
       chips.push(state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'));
     } else {
@@ -332,6 +336,49 @@
       s.className = 'chip';
       s.textContent = c;
       box.appendChild(s);
+    });
+  }
+
+  // The thickness the program is cut for. 2D and tubing always use the number on Setup.
+  // 2.5D hides that field and takes the part's thickness from CAD.
+  function jobThickness() {
+    var p = state.parts[0];
+    return (state.mode === '2.5d' && p && p.cadThickness) || state.thickness;
+  }
+
+  // CAD sizes carry float noise (0.5650003051), and 6mm stock is often typed as 0.236".
+  var THICKNESS_TOLERANCE = 0.001;
+
+  // Warn when a part's CAD thickness differs from Setup. The number on Setup is what gets
+  // cut, and it may still be the untouched default, so this stays above the navigation
+  // buttons on every step, through to saving the program.
+  function updateThicknessNotice() {
+    var box = $('#thickness-notice');
+    if (!box) return;
+    // CAD measures the whole section of a tube, so compare its height, not its wall.
+    var isTube = state.mode === 'tubing';
+    var entered = isTube ? state.tubeHeight : state.thickness;
+    var differ = state.mode === '2.5d' ? [] : state.parts.filter(function (p) {
+      return p.cadThickness && Math.abs(p.cadThickness - entered) > THICKNESS_TOLERANCE;
+    });
+    box.hidden = !differ.length;
+    box.textContent = '';
+    if (!differ.length) return;
+
+    var what = isTube ? 'Tube height' : 'Thickness';
+    var title = document.createElement('strong');
+    title.textContent = '\u26a0 ' + what + ' does not match CAD';
+    box.appendChild(title);
+    var lines = ['Using ' + (isTube ? state.tubeHeight_text : state.thickness_text) + ' from Setup.'];
+    differ.slice(0, 3).forEach(function (p) {
+      lines.push(p.name + ' is ' + (Math.round(p.cadThickness * 10000) / 10000) + '" in CAD.');
+    });
+    if (differ.length > 3) lines.push((differ.length - 3) + ' more also differ.');
+    lines.push('Measure your stock. If Setup is wrong, go back and change it.');
+    lines.forEach(function (text) {
+      var div = document.createElement('div');
+      div.textContent = text;
+      box.appendChild(div);
     });
   }
 
@@ -391,6 +438,7 @@
       $('#btn-do').disabled = true;   // enabled once generation finishes
       setupFinalAction();
       resetPreview();
+      state.switches = {};            // every visit starts from the team config
       generate();                     // auto-generate on entry
     }
     // Keep Onshape in continuous face-selection mode only while on the Parts step.
@@ -452,13 +500,16 @@
     bindLengthField($('#f-tool'),
       function () { return state.tool_diameter_text; },
       function (inches, text) { state.tool_diameter = inches; state.tool_diameter_text = text; });
+    var toolSel = $('#f-tool-select');
+    if (toolSel) toolSel.addEventListener('change', function () { pickLibraryTool(parseInt(this.value, 10)); });
+    applyToolLibrary((CFG.machines || {})[state.machine_id || CFG.currentMachineId], null);
     bindLengthField($('#f-thickness'),
       function () { return state.thickness_text; },
-      function (inches, text) { state.thickness = inches; state.thickness_text = text; });
+      function (inches, text) { state.thickness = inches; state.thickness_text = text; updateThicknessNotice(); });
     $('#f-material').addEventListener('change', function () { if (state.mode !== 'tubing') state.material = this.value; });
     bindLengthField($('#f-tube-height'),
       function () { return state.tubeHeight_text; },
-      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; });
+      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; updateThicknessNotice(); });
     $('#f-square-end').addEventListener('change', function () { state.squareEnd = this.checked; });
     $('#f-cut-to-length').addEventListener('change', function () { state.cutToLength = this.checked; });
     applyModeUI();
@@ -468,6 +519,47 @@
   // from the per-machine data the server embedded (CFG.machines) so the Layout bounds,
   // tool default, and Material dropdown reflect the SELECTED machine, not the default.
   // Also persists the choice to the session so a reload keeps it.
+  // Tool library: a machine whose config lists `tools:` gets a tool picker in place of the
+  // free-text diameter box. The picked tool sets the diameter and is sent as tool_number,
+  // so the server emits T<n> M6 + G43 H<n>. Machines without a list keep the text box and
+  // send no tool number (portable output, no M6).
+  function applyToolLibrary(info, keepNumber) {
+    var tools = (info && info.tools) || [];
+    var selField = $('#tool-select-field'), textField = $('#tool-text-field'), sel = $('#f-tool-select');
+    if (!sel || !selField || !textField) return false;
+    if (!tools.length) {
+      selField.hidden = true; textField.hidden = false;
+      state.tool_number = null;
+      return false;
+    }
+    sel.innerHTML = '';
+    tools.forEach(function (t) {
+      var o = document.createElement('option');
+      o.value = String(t.number);
+      o.textContent = 'T' + t.number + ' - ' + t.name + ' (' + t.diameter_text + ')';
+      sel.appendChild(o);
+    });
+    var want = tools.some(function (t) { return t.number === keepNumber; }) ? keepNumber
+      : (info.default_tool_number != null ? info.default_tool_number : tools[0].number);
+    selField.hidden = false; textField.hidden = true;
+    pickLibraryTool(want, tools);
+    return true;
+  }
+
+  function pickLibraryTool(number, tools) {
+    tools = tools || ((CFG.machines || {})[state.machine_id || CFG.currentMachineId] || {}).tools || [];
+    var t = tools.filter(function (x) { return x.number === number; })[0] || tools[0];
+    if (!t) return;
+    state.tool_number = t.number;
+    state.tool_diameter = t.diameter;
+    state.tool_diameter_text = t.diameter_text;
+    var sel = $('#f-tool-select');
+    if (sel) sel.value = String(t.number);
+    if (state.step === 'layout') { updateLayoutInfo(); drawLayout(); }
+    updateSummary();
+    dbg('tool', { number: t.number, diameter: t.diameter });
+  }
+
   function selectMachine(mid) {
     var oldInfo = (CFG.machines || {})[state.machine_id];
     state.machine_id = mid;
@@ -477,8 +569,16 @@
       rebuildMaterialOptions(info.materials);
       // Follow the new machine's default tool ONLY if the field still holds the previous
       // machine's default (i.e. the user hasn't typed a custom value) — never clobber input.
+      var hadLibrary = state.tool_number != null;
       var toolInput = $('#f-tool');
-      if (toolInput && info.tool_text && oldInfo && state.tool_diameter_text === oldInfo.tool_text) {
+      if (applyToolLibrary(info, state.tool_number)) {
+        // Tool picker now drives the diameter.
+      } else if (hadLibrary && toolInput && info.tool_text) {
+        // Leaving a tool-library machine: the text box shows this machine's default.
+        toolInput.value = info.tool_text;
+        state.tool_diameter_text = info.tool_text;
+        state.tool_diameter = info.tool || parseLength(info.tool_text) || state.tool_diameter;
+      } else if (toolInput && info.tool_text && oldInfo && state.tool_diameter_text === oldInfo.tool_text) {
         toolInput.value = info.tool_text;
         state.tool_diameter_text = info.tool_text;
         state.tool_diameter = info.tool || parseLength(info.tool_text) || state.tool_diameter;
@@ -531,6 +631,7 @@
     var tf = $('#tube-fields'); if (tf) tf.hidden = !isTube;
     renderStepbar();
     updatePartsModeNote();
+    updateThicknessNotice();
   }
 
   function updatePartsModeNote() {
@@ -571,6 +672,7 @@
       li.querySelector('.remove').addEventListener('click', function () { removePart(p.id); });
       ul.appendChild(li);
     });
+    updateThicknessNotice();
     renderDebug();
   }
 
@@ -583,23 +685,15 @@
       alert('Tubing allows at most two faces (one per side). Remove a face first.');
       return;
     }
-    // Adopt the CAD-discovered stock thickness when the server found one.
-    //  - 2.5D: the field is hidden and thickness is authoritative (G-code re-derives it
-    //    from the DXF regardless); always adopt.
-    //  - 2D: seed the still-editable field from the first part's designed height so the
-    //    user starts from the real value and can change it. Only the first part seeds it,
-    //    so re-importing later parts won't clobber a value the user may have adjusted.
-    if (data.thickness && (state.mode === '2.5d' || state.parts.length === 0)) {
-      state.thickness = data.thickness;
-      state.thickness_text = (Math.round(data.thickness * 10000) / 10000) + '"';   // shown in inches
-      var tin = $('#f-thickness'); if (tin) tin.value = state.thickness_text;       // reflect in the editable 2D field
-    }
     var p = {
       id: ++partSeq,
       name: data.name || ('part ' + (partSeq)),
       width: data.width, height: data.height,
       outline: data.outline, holes: data.holes || [], inner: data.inner || [],
       file: file,
+      // The part's size in CAD, square to the picked face, or null if unknown. Never
+      // replaces what was entered on Setup; see updateThicknessNotice and jobThickness.
+      cadThickness: data.thickness || null,
       cx: 0, cy: 0, rotation: 0, flipped: false,
     };
     // Initial placement: bottom edge on Y=0, stacked to the right of existing parts.
@@ -1255,32 +1349,94 @@
     el.appendChild(document.createTextNode(' — ' + (CFG.configTeamName || 'Unknown')));
   }
 
+  var genSeq = 0;  // newest generate() call; replies to older ones are ignored
+
+  // Make the program. Resolves to true if it is on screen, false if it failed, and
+  // undefined if a newer call replaced this one.
   function generate() {
+    genSeq++;
+    state.lastResponse = null;   // the old program can't be saved from here on
+    setBusy(true);
     $('#preview-errors').textContent = '';
     $('#gen-status').textContent = 'Generating…';
 
-    if (state.mode === 'tubing') { generateTube(); }
-    else if (state.mode === '2.5d') { generateSingle(); }
-    else { generateJob(); }
+    if (state.mode === 'tubing') return generateTube();
+    if (state.mode === '2.5d') return generateSingle();
+    return generateJob();
   }
 
-  // Shared POST /process handler for the single-file paths (2.5D and tubing).
-  function submitToProcess(fd, label) {
+  // While busy, what's on screen is out of date: dim it and lock the switches and Save.
+  function setBusy(busy) {
+    $('#preview-result').classList.toggle('busy', busy);
+    lockSwitches(busy);
+    $('#btn-do').disabled = busy || !state.lastResponse;
+  }
+
+  function lockSwitches(locked) {
+    $all('#preview-settings-list input').forEach(function (i) { i.disabled = locked; });
+  }
+
+  function genFailed(msg) {
+    setBusy(false);
+    $('#preview-errors').textContent = msg;
+    $('#gen-status').textContent = '';
+    return false;
+  }
+
+  // Shared POST for every mode. errorText picks the message out of a failed reply.
+  function postProgram(url, fd, label, errorText) {
+    var seq = genSeq;
     dbg(label + ':req');
-    return fetch('/process', { method: 'POST', body: fd })
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-      .then(function (res) {
-        if (!res.ok || res.j.error) { $('#preview-errors').textContent = res.j.details || res.j.error || 'Generation failed'; $('#gen-status').textContent = ''; return; }
-        dbg(label + ':ok', { time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
+    return fetch(url, { method: 'POST', body: fd })
+      .then(function (r) {
+        if (r.status === 429) throw new Error('too many programs in one minute. Wait a minute, then try again.');
+        return r.json().then(function (j) { return { ok: r.ok, j: j }; });
       })
-      .catch(function (e) { $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+      .then(function (res) {
+        if (seq !== genSeq) return undefined;
+        if (!res.ok || !res.j.success) return genFailed(errorText(res.j));
+        dbg(label + ':ok', { time: res.j.cycle_time });
+        showResult(res.j);
+        return true;
+      }, function (e) {
+        if (seq !== genSeq) return undefined;
+        dbg(label + ':fail', String(e));
+        return genFailed('Request failed: ' + (e.message || e));
+      });
+  }
+
+  function processError(j) { return j.details || j.error || 'Generation failed'; }
+  function jobError(j) {
+    if (j.part_errors) return j.part_errors.map(function (e) { return '• ' + e.error; }).join('\n');
+    return j.error || j.details || 'Generation failed';
+  }
+
+  // A switch makes a whole new program, so the preview, the box and the file stay one
+  // thing. If that fails, go back to the program and switches from before.
+  function flipSwitch(key, on) {
+    var oldResponse = state.lastResponse, oldSwitches = state.switches;
+    state.switches = Object.assign({}, oldSwitches);
+    state.switches[key] = on;
+    generate().then(function (ok) {
+      if (ok === undefined) return;
+      if (!ok) {
+        var why = $('#preview-errors').textContent;
+        state.switches = oldSwitches;
+        showResult(oldResponse);
+        $('#preview-errors').textContent = 'The setting was not changed. ' + why;
+      }
+      // The list was rebuilt, so give keyboard users their place back.
+      var input = $('#preview-settings-list input[data-key="' + key + '"]');
+      if (input) input.focus({ preventScroll: true });
+      // The warning is at the top of the box, which may be scrolled out of view.
+      var warning = $('#preview-settings-list .danger');
+      if (warning) warning.scrollIntoView({ block: 'nearest' });
+    });
   }
 
   function generateTube() {
     var p = state.parts[0];
-    if (!p) { $('#preview-errors').textContent = 'Add a tube face first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
+    if (!p) return Promise.resolve(genFailed('Add a tube face first.'));
     var fd = new FormData();
     fd.append('file', p.file, p.name + '.dxf');
     // A second face (optional) machines a distinct pattern on the opposite side; with
@@ -1289,6 +1445,7 @@
     fd.append('material', 'aluminum_tube');
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
+    if (state.tool_number != null) fd.append('tool_number', state.tool_number);
     fd.append('thickness', state.thickness);       // tube wall thickness
     // Both faces share one orientation on the jig; the backend applies this single
     // rotation to every face. Tube rotation is hard-snapped to 90 deg in the Layout step.
@@ -1298,7 +1455,8 @@
     fd.append('cut_to_length', state.cutToLength ? '1' : '0');
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'tube');
+    fd.append('switches', JSON.stringify(state.switches));
+    return postProgram('/process', fd, 'tube', processError);
   }
 
   // Filename base for a multi-part job: the distinct part names joined with "_", capped
@@ -1326,9 +1484,10 @@
     var bb = combinedBBox() || { minX: 0, minY: 0, w: 0, h: 0 };
     var job = {
       material: state.material, tool_diameter: state.tool_diameter, machine_id: state.machine_id,
+      tool_number: state.tool_number,
       thickness: state.thickness, tab_spacing: state.tab_spacing,
       stock: { width: bb.w, height: bb.h },
-      name: jobFilename(), parts: [],
+      name: jobFilename(), switches: state.switches, parts: [],
     };
     state.parts.forEach(function (p, i) {
       var pl = placement(p);
@@ -1341,43 +1500,27 @@
     });
     fd.append('job', JSON.stringify(job));
     fd.append('timestamp', timestamp());
-    dbg('process-job:req', { parts: job.parts.length });
-    return fetch('/process-job', { method: 'POST', body: fd })
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-      .then(function (res) {
-        if (!res.ok || !res.j.success) { showGenErrors(res.j); return; }
-        dbg('process-job:ok', { parts: (res.j.parts || []).length, time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
-      })
-      .catch(function (e) { dbg('process-job:fail', String(e)); $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+    return postProgram('/process-job', fd, 'process-job', jobError);
   }
 
   function generateSingle() {
     var p = state.parts[0];
-    if (!p) { $('#preview-errors').textContent = 'Add a part first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
+    if (!p) return Promise.resolve(genFailed('Add a part first.'));
     var fd = new FormData();
     fd.append('file', p.file, p.name + '.dxf');
     fd.append('material', state.material);
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
-    fd.append('thickness', state.thickness);
+    if (state.tool_number != null) fd.append('tool_number', state.tool_number);
+    fd.append('thickness', jobThickness());
     fd.append('origin_corner', 'bottom-left');
     fd.append('rotation', Math.round(p.rotation) % 360);
     fd.append('mirror', '0');  // 2.5D never mirrors (flip disabled in this mode)
     fd.append('tab_spacing', state.tab_spacing);
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'process');
-  }
-
-  function showGenErrors(j) {
-    $('#gen-status').textContent = '';
-    if (j && j.part_errors) {
-      $('#preview-errors').textContent = j.part_errors.map(function (e) { return '• ' + e.error; }).join('\n');
-    } else {
-      $('#preview-errors').textContent = (j && (j.error || j.details)) || 'Generation failed';
-    }
+    fd.append('switches', JSON.stringify(state.switches));
+    return postProgram('/process', fd, 'process', processError);
   }
 
   function showNotes(resp) {
@@ -1390,17 +1533,48 @@
     el.hidden = !notes.length;
   }
 
+  function showSettings(resp) {
+    var list = $('#preview-settings-list');
+    if (!list) return;
+    list.textContent = '';
+    (resp.settings || []).forEach(function (s) {
+      if (s.card === '') return;   // only for the record in the .nc file
+      var dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = s.label;
+      dd.textContent = s.card || s.value;
+      if (s.danger) dt.className = dd.className = 'danger';
+      else if (s.label === 'Max depth') dt.className = dd.className = 'main';
+      else if (s.alert) dd.className = 'alert';
+      (s.switches || []).forEach(function (sw) {
+        var label = document.createElement('label'), input = document.createElement('input');
+        label.className = 'switch';
+        input.type = 'checkbox';
+        input.checked = sw.on;
+        input.setAttribute('data-key', sw.key);
+        input.addEventListener('change', function () { flipSwitch(sw.key, this.checked); });
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(' ' + sw.label));
+        dd.appendChild(label);
+      });
+      list.appendChild(dt);
+      list.appendChild(dd);
+    });
+  }
+
   function showResult(resp) {
+    state.lastResponse = resp;
     $('#gen-status').textContent = '';
     $('#preview-result').hidden = false;
     showNotes(resp);
+    showSettings(resp);
     var t = resp.cycle_time ? ('Estimated cycle time: ' + resp.cycle_time) : '';
     var n;
     if (state.mode === 'tubing') { n = state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'); }
     else { n = resp.parts ? (resp.parts.length + ' part(s)') : '1 part'; }
     $('#preview-stats').textContent = [n, t].filter(Boolean).join(' · ');
-    $('#btn-do').disabled = false;   // gcode ready — enable the save/download action
-    show3DPreview(resp);
+    setBusy(false);   // gcode ready — enable the save/download action
+    try { show3DPreview(resp); }
+    catch (e) { $('#preview-errors').textContent = '3D preview failed: ' + e; }
     updateSummary();  // refresh the stock chip with the server-authoritative size
   }
 
@@ -1432,7 +1606,7 @@
       var bb = combinedBBox();
       W = (resp.stock && resp.stock.width) || (bb ? bb.w : state.machine.width);
       D = (resp.stock && resp.stock.height) || (bb ? bb.h : state.machine.height);
-      stockH = state.thickness;
+      stockH = jobThickness();
     }
     viewer.load(resp.gcode, {
       stockWidth: W, stockDepth: D,
@@ -1513,8 +1687,15 @@
 
   function driveUpload(token) {
     var status = $('#gen-status'), errs = $('#preview-errors'), btn = $('#btn-do');
+    // Signing in takes a while, and a switch may have replaced the program since.
+    if (!state.lastResponse || state.lastResponse.filename !== token) {
+      errs.textContent = 'The program changed, so the old one was not uploaded. Save it again.';
+      return;
+    }
     status.textContent = 'Uploading to Google Drive…';
     btn.disabled = true;
+    lockSwitches(true);
+    function unlock() { if (state.lastResponse) { btn.disabled = false; lockSwitches(false); } }
     // POST as JSON so require_auth returns 401 (not an HTML redirect) if still unauthed.
     fetch('/drive/upload/' + token, {
       method: 'POST', credentials: 'same-origin',
@@ -1522,11 +1703,11 @@
     })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
-        btn.disabled = false;
+        unlock();
         if (res.ok && res.j.success) { status.textContent = res.j.message || 'Saved to Google Drive.'; }
         else { errs.textContent = (res.j && res.j.message) || 'Drive upload failed.'; status.textContent = ''; }
       })
-      .catch(function (e) { btn.disabled = false; errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
+      .catch(function (e) { unlock(); errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
   }
 
   function bindFinalAction() {
