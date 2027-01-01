@@ -26,6 +26,10 @@ in, so `G53 G0 Z...` must stay on one line. That line is only emitted when
 `park_position` or a `tools:` library is configured (see below) - a controller that rejects
 multi-G-word blocks would likely reject it too, so leave both unset on such machines.
 
+On **PathPilot and LinuxCNC** (read from the machine's `controller` name) inch programs also
+emit `G64 P0.005` right after `G20`, which keeps path blending within 0.005" of the programmed
+path. Other controllers don't get it: GRBL rejects `G64`.
+
 Every tool is assumed to have at least **0.5" length of cut (LOC)**. Stock thicker than 0.5"
 is refused, and stock thicker than 0.375" adds a warning to check the tool, in the app and in
 the G-code header. The limits are `ASSUMED_MIN_LOC` and `LOC_CHECK_DEPTH` in

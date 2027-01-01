@@ -9,6 +9,7 @@ Generates G-code from DXF files with predefined operations for:
 
 # Standard library
 import argparse
+import bisect
 import datetime
 import math
 import os
@@ -19,7 +20,7 @@ from typing import List, Tuple, Optional, Dict, Any
 
 # Third-party
 import ezdxf
-from shapely import affinity
+from shapely import affinity, maximum_inscribed_circle
 from shapely.geometry import Point, Polygon, LinearRing, MultiPolygon, LineString
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
@@ -1931,6 +1932,17 @@ class FRCPostProcessor:
             'G90  ; Absolute positioning',
         ]
 
+    def _path_blending_gcode(self) -> List[str]:
+        """Limit how far the controller may round corners, as Tormach recommends.
+
+        Without a tolerance a LinuxCNC-type control may stray any distance from the path to
+        keep its speed up. Only for PathPilot and LinuxCNC: GRBL rejects G64 and Mach gives it
+        other rules. Call after G20, because PathPilot wants the value in inches."""
+        controller = (self.machine_controller or '').lower()
+        if self.units != 'inch' or not any(c in controller for c in ('pathpilot', 'linuxcnc')):
+            return []
+        return ['G64 P0.005  ; Path blending, stay within 0.005 inch of the path']
+
     def _tool_change_gcode(self) -> List[str]:
         """Tool change + tool length compensation, ONLY when a tool number is configured.
 
@@ -2161,6 +2173,7 @@ class FRCPostProcessor:
             gcode.append("G20  ; Inches")
         else:
             gcode.append("G21  ; Millimeters")
+        gcode.extend(self._path_blending_gcode())
         gcode.extend(self._tool_change_gcode())
         raise_z = self._raise_z_gcode()
         gcode.extend(raise_z)
@@ -3128,7 +3141,8 @@ class FRCPostProcessor:
         ramp_start_height = self.material_top + self.ramp_start_clearance
 
         # Calculate helical entry passes
-        entry_radius = min(stepover, final_toolpath_radius)  # Use first stepover radius
+        # One stepover, but under the tool radius so the helix leaves no post at the center
+        entry_radius = min(stepover, final_toolpath_radius, self.tool_radius * 0.9)
         num_helical_passes, depth_per_pass = self._calculate_helical_passes(entry_radius, ramp_start_height=ramp_start_height)
 
         gcode.append(f"(Hole {diameter:.3f}\" dia: helical entry at {entry_radius:.4f}\" radius, then {num_radial_passes} radial passes)")
@@ -3527,6 +3541,41 @@ class FRCPostProcessor:
         self._emit_ring_cut_with_corner_slowdown(gcode, ring, self.feed_rate)
         return start
 
+    @staticmethod
+    def _helix_fits(tool_region, point, helix_radius: float) -> bool:
+        """True when a helix of this radius around `point` keeps the tool center inside
+        `tool_region` (the pocket already shrunk by the tool radius)."""
+        return tool_region.contains(point) and tool_region.boundary.distance(point) >= helix_radius
+
+    @staticmethod
+    def _widest_point(tool_region):
+        """The point of a polygon farthest from its walls."""
+        return Point(maximum_inscribed_circle(tool_region).coords[0])
+
+    def _add_strip_rings(self, offset_poly, contours, stepover: float, cleared=None):
+        """Add a ring wherever neighboring clearing passes would leave material between them.
+
+        With a stepover over half the tool, the middle of a pocket can be too wide for the
+        last ring to reach and too narrow for another full step, which leaves a thin strip.
+        `contours` runs from the wall inward and the result does too. `cleared` is the area
+        the entry helix has already cut."""
+        result = []
+        outer = offset_poly
+        for inner in list(contours) + [None]:
+            strip = outer.buffer(-self.tool_radius)
+            if inner is not None:
+                strip = strip.difference(inner.buffer(self.tool_radius))
+            if cleared is not None:
+                strip = strip.difference(cleared)
+            if not strip.buffer(-0.0005 * self.tool_diameter).is_empty:
+                # Half a stepover in: reaches the middle of any strip, which is at most one
+                # stepover from the outer ring.
+                result.append(outer.buffer(-stepover / 2))
+            if inner is not None:
+                result.append(inner)
+                outer = inner
+        return result
+
     def _generate_pocket_gcode(self, pocket_points: List[Tuple[float, float]]) -> List[str]:
         """Generate G-code for a pocket with tool compensation (offset inward) and helical entry.
         Uses spiral clearing for circular pockets, contour-parallel for non-circular."""
@@ -3565,31 +3614,47 @@ class FRCPostProcessor:
         entry_point = offset_poly.centroid
         if not offset_poly.contains(entry_point):
             entry_point = offset_poly.representative_point()
+        helix_radius = self.tool_radius * self.helix_radius_multiplier  # Helix radius from material preset
+        if not self._helix_fits(offset_poly, entry_point, helix_radius):
+            # Try the roomiest spot in the pocket before giving up on a helix
+            entry_point = self._widest_point(offset_poly)
+        helix_fits = self._helix_fits(offset_poly, entry_point, helix_radius)
         entry_x = entry_point.x
         entry_y = entry_point.y
 
         # Calculate helical entry parameters
-        helix_radius = self.tool_radius * self.helix_radius_multiplier  # Helix radius from material preset
         ramp_start_height = self.material_top + self.ramp_start_clearance
         num_helical_passes, depth_per_pass = self._calculate_helical_passes(helix_radius, ramp_start_height=ramp_start_height)
 
-        gcode.append(f"(Pocket with helical entry at center: {num_helical_passes} passes at {self.ramp_angle} deg)")
+        if helix_fits:
+            gcode.append(f"(Pocket with helical entry at center: {num_helical_passes} passes at {self.ramp_angle} deg)")
 
-        # Position at pocket center
-        gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.traverse_rate}  ; Position at pocket center")
-        gcode.extend(self._approach_ramp_start(ramp_start_height))
+            # Position at pocket center
+            gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.traverse_rate}  ; Position at pocket center")
+            gcode.extend(self._approach_ramp_start(ramp_start_height))
 
-        # Helical entry at center
-        start_x = entry_x + helix_radius
-        start_y = entry_y
-        gcode.append(f"G1 X{start_x:.4f} Y{start_y:.4f} F{self.traverse_rate}  ; Move to helix start (above material)")
+            # Helical entry at center
+            start_x = entry_x + helix_radius
+            start_y = entry_y
+            gcode.append(f"G1 X{start_x:.4f} Y{start_y:.4f} F{self.traverse_rate}  ; Move to helix start (above material)")
 
-        for pass_num in range(num_helical_passes):
-            target_z = ramp_start_height - (pass_num + 1) * depth_per_pass
-            gcode.append(f"G3 X{start_x:.4f} Y{start_y:.4f} I{-helix_radius:.4f} J0 Z{target_z:.4f} F{self.ramp_feed_rate}  ; Helical pass {pass_num + 1}/{num_helical_passes} CCW for climb milling")
+            for pass_num in range(num_helical_passes):
+                target_z = ramp_start_height - (pass_num + 1) * depth_per_pass
+                gcode.append(f"G3 X{start_x:.4f} Y{start_y:.4f} I{-helix_radius:.4f} J0 Z{target_z:.4f} F{self.ramp_feed_rate}  ; Helical pass {pass_num + 1}/{num_helical_passes} CCW for climb milling")
 
-        # Return to center after helix
-        gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.feed_rate}  ; Return to pocket center")
+            # Return to center after helix
+            gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.feed_rate}  ; Return to pocket center")
+            cur_pos = (entry_x, entry_y)
+        else:
+            # Too narrow for the helix, which would cut into the walls: ramp down along the
+            # tool-compensated outline instead. The tool spans the whole width, so this
+            # also clears the middle.
+            gcode.append("(Narrow pocket: ramping in along the outline)")
+            start = offset_points[0]
+            gcode.append(f"G1 X{start[0]:.4f} Y{start[1]:.4f} F{self.traverse_rate}  ; Position above the outline")
+            gcode.extend(self._approach_ramp_start(ramp_start_height))
+            self._emit_ring_ramp(gcode, offset_points, ramp_start_height, self.cut_depth)
+            cur_pos = start
 
         # Calculate stepover for pocket clearing
         stepover = self.tool_diameter * self.stepover_percentage
@@ -3599,7 +3664,7 @@ class FRCPostProcessor:
         # when the pocket really is circular; everything else falls through to the
         # general contour-parallel strategy, which handles arbitrary (e.g. slot-shaped)
         # pockets that a circular spiral would leave uncleared in the corners.
-        circle = self._detect_solid_circle(pocket_poly)
+        circle = self._detect_solid_circle(pocket_poly) if helix_fits else None
         if circle is not None:
             final_radius = math.sqrt(offset_poly.area / math.pi)  # tool-center travel radius
             if final_radius > 0.001:
@@ -3611,9 +3676,9 @@ class FRCPostProcessor:
         # (a circular spiral would leave material in slot-shaped pockets)
         gcode.append(f"(Pocket clearing - using contour-parallel stepover passes)")
 
-        # Depth the helix reached; every contour/perimeter pass cuts at this Z, and a ramped
+        # Depth the entry reached; every contour/perimeter pass cuts at this Z, and a ramped
         # re-entry (in _link_and_cut_ring) must ramp back down to it.
-        final_cut_z = ramp_start_height - num_helical_passes * depth_per_pass
+        final_cut_z = self.cut_depth
 
         # Generate inward offsets from perimeter to center
         contours = []
@@ -3624,6 +3689,9 @@ class FRCPostProcessor:
             if test_poly.is_empty or test_poly.area < 0.001:
                 break
             contours.append(test_poly)   # may be a MultiPolygon for complex (e.g. concave) shapes
+        entry_cleared = (Point(entry_x, entry_y).buffer(helix_radius + self.tool_radius)
+                         if helix_fits else None)
+        contours = self._add_strip_rings(offset_poly, contours, stepover, entry_cleared)
 
         gcode.append(f"(Contour-parallel clearing: {len(contours)} offset passes)")
 
@@ -3634,7 +3702,6 @@ class FRCPostProcessor:
         # start nearest the tool, keeping links to a short one-stepover hop. The tool sits at the
         # pocket entry (at depth) after the helix.
         link_tol = 1e-4
-        cur_pos = (entry_x, entry_y)
         pass_number = 0
         for contour_geom in reversed(contours):
             polygons_to_cut = []
@@ -3904,6 +3971,10 @@ class FRCPostProcessor:
         if not pocket_poly.is_valid or pocket_poly.is_empty:
             return gcode
 
+        # Nothing to go around: the plain pocket toolpath handles any outline
+        if len(pocket_poly.interiors) == 0:
+            return self._generate_pocket_gcode(list(pocket_poly.exterior.coords)[:-1])
+
         # Check groove width for polygons with interior holes (rings/grooves)
         if len(pocket_poly.interiors) > 0:
             min_groove_width = float('inf')
@@ -3940,53 +4011,58 @@ class FRCPostProcessor:
                 return self._generate_circular_ring_gcode(
                     pocket_poly, offset_poly, cx, cy, outer_r, inner_r)
 
-        # Find a good entry point within the machining area
-        # CRITICAL: For rings/donuts, centroid is in the center hole (island)!
-        # Use representative_point() which is guaranteed to be inside the solid geometry
-        if hasattr(offset_poly, 'representative_point'):
-            rep_point = offset_poly.representative_point()
-            entry_x = rep_point.x
-            entry_y = rep_point.y
-        elif hasattr(offset_poly, 'geoms'):
-            # MultiPolygon - use representative point of largest piece
-            largest_poly = max(offset_poly.geoms, key=lambda p: p.area)
-            rep_point = largest_poly.representative_point()
-            entry_x = rep_point.x
-            entry_y = rep_point.y
-        else:
-            # Fallback to centroid
-            entry_x = offset_poly.centroid.x
-            entry_y = offset_poly.centroid.y
+        if isinstance(offset_poly, MultiPolygon):
+            center_x, center_y = pocket_poly.centroid.x, pocket_poly.centroid.y
+            self._add_error(f"Pocket at approximately ({center_x:.3f}, {center_y:.3f}) has a spot "
+                            f"too narrow for the {self.tool_diameter:.4f}\" tool to pass through")
+            return gcode
+
+        # Canonical orientation makes the exterior CCW (climb around the pocket wall) and
+        # interiors CW (climb around any island), matching the CCW hole/helical toolpaths.
+        offset_poly = orient(offset_poly, 1.0)
+        outer_points = list(offset_poly.exterior.coords)[:-1]
+
+        # Entry point: guaranteed to be in the machining area, unlike the centroid, which for
+        # a ring is in the middle of the island
+        helix_radius = self.tool_radius * self.helix_radius_multiplier
+        entry_point = offset_poly.representative_point()
+        if not self._helix_fits(offset_poly, entry_point, helix_radius):
+            entry_point = self._widest_point(offset_poly)
+        entry_x, entry_y = entry_point.x, entry_point.y
 
         # Calculate helical entry parameters
-        helix_radius = self.tool_radius * self.helix_radius_multiplier
-
-        # Adapt helix radius to fit within available space
-        # The max helix radius at the entry point is the distance from entry to nearest boundary
-        max_helix_radius = offset_poly.boundary.distance(Point(entry_x, entry_y))
-        if helix_radius > max_helix_radius * 0.9:  # 90% safety factor
-            helix_radius = max(max_helix_radius * 0.9, self.tool_radius * 0.25)  # Floor at 25% of tool_radius
-
         ramp_start_height = self.material_top + self.ramp_start_clearance
-        num_helical_passes, depth_per_pass = self._calculate_helical_passes(helix_radius, ramp_start_height=ramp_start_height)
+        final_cut_z = self.cut_depth
 
-        gcode.append(f"(Island-aware pocket with helical entry: {num_helical_passes} passes at {self.ramp_angle} deg)")
+        if self._helix_fits(offset_poly, entry_point, helix_radius):
+            num_helical_passes, depth_per_pass = self._calculate_helical_passes(helix_radius, ramp_start_height=ramp_start_height)
+            gcode.append(f"(Island-aware pocket with helical entry: {num_helical_passes} passes at {self.ramp_angle} deg)")
 
-        # Position at entry point
-        gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.traverse_rate}  ; Position at entry point")
-        gcode.extend(self._approach_ramp_start(ramp_start_height))
+            # Position at entry point
+            gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.traverse_rate}  ; Position at entry point")
+            gcode.extend(self._approach_ramp_start(ramp_start_height))
 
-        # Helical entry
-        start_x = entry_x + helix_radius
-        start_y = entry_y
-        gcode.append(f"G1 X{start_x:.4f} Y{start_y:.4f} F{self.traverse_rate}  ; Move to helix start")
+            # Helical entry
+            start_x = entry_x + helix_radius
+            start_y = entry_y
+            gcode.append(f"G1 X{start_x:.4f} Y{start_y:.4f} F{self.traverse_rate}  ; Move to helix start")
 
-        for pass_num in range(num_helical_passes):
-            target_z = ramp_start_height - (pass_num + 1) * depth_per_pass
-            gcode.append(f"G3 X{start_x:.4f} Y{start_y:.4f} I{-helix_radius:.4f} J0 Z{target_z:.4f} F{self.ramp_feed_rate}  ; Helical pass {pass_num + 1}/{num_helical_passes}")
+            for pass_num in range(num_helical_passes):
+                target_z = ramp_start_height - (pass_num + 1) * depth_per_pass
+                gcode.append(f"G3 X{start_x:.4f} Y{start_y:.4f} I{-helix_radius:.4f} J0 Z{target_z:.4f} F{self.ramp_feed_rate}  ; Helical pass {pass_num + 1}/{num_helical_passes}")
 
-        # Return to entry point after helix
-        gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.feed_rate}  ; Return to entry point")
+            # Return to entry point after helix
+            gcode.append(f"G1 X{entry_x:.4f} Y{entry_y:.4f} F{self.feed_rate}  ; Return to entry point")
+            cur_pos = (entry_x, entry_y)
+            entry_cleared = Point(cur_pos).buffer(helix_radius + self.tool_radius)
+        else:
+            # Too narrow for the helix, as in _generate_pocket_gcode
+            gcode.append("(Narrow island-aware pocket: ramping in along the outline)")
+            cur_pos = outer_points[0]
+            gcode.append(f"G1 X{cur_pos[0]:.4f} Y{cur_pos[1]:.4f} F{self.traverse_rate}  ; Position above the outline")
+            gcode.extend(self._approach_ramp_start(ramp_start_height))
+            self._emit_ring_ramp(gcode, outer_points, ramp_start_height, final_cut_z)
+            entry_cleared = None
 
         # Calculate stepover for pocket clearing
         stepover = self.tool_diameter * self.stepover_percentage
@@ -4025,7 +4101,11 @@ class FRCPostProcessor:
             else:
                 contours.append(offset_circle)
 
+        contours = self._add_strip_rings(offset_poly, contours, stepover, entry_cleared)
         gcode.append(f"(Contour-parallel clearing: {len(contours)} offset passes)")
+
+        # Links go through _link_and_cut_ring, which retracts instead of cutting across an island
+        link_tol = 1e-4
 
         # Cut contours from outside-in
         pass_number = 0
@@ -4043,55 +4123,28 @@ class FRCPostProcessor:
 
                 # Canonical orientation (exterior CCW) = climb milling for interior pockets.
                 poly_to_cut = orient(poly_to_cut, 1.0)
-                contour_coords = list(poly_to_cut.exterior.coords)
+                contour_coords = list(poly_to_cut.exterior.coords)[:-1]
                 if len(contour_coords) < 3:
                     continue
 
                 pass_number += 1
                 gcode.append(f"(Contour pass {pass_number})")
+                cur_pos = self._link_and_cut_ring(gcode, contour_coords, cur_pos, offset_poly,
+                                                  ramp_start_height, final_cut_z, link_tol)
 
-                gcode.append(f"G1 X{contour_coords[0][0]:.4f} Y{contour_coords[0][1]:.4f} F{self.feed_rate}")
-                for point in contour_coords[1:]:
-                    gcode.append(f"G1 X{point[0]:.4f} Y{point[1]:.4f} F{self.feed_rate}")
-
-        # Final pass - trace tool-compensated boundary (exterior + interiors). Canonical
-        # orientation makes the exterior CCW (climb around the pocket wall) and interiors CW
-        # (climb around any island), matching the CCW hole/helical toolpaths.
-        if isinstance(offset_poly, Polygon):
-            offset_poly = orient(offset_poly, 1.0)
-        exterior_coords = list(offset_poly.exterior.coords)[:-1]
-        if len(exterior_coords) >= 3:
+        # Final pass: the tool-compensated wall, then around each island, each with a spring
+        # pass at zero stepover to relieve tool deflection.
+        walls = [('final outer perimeter', outer_points)]
+        walls += [('inner boundary', list(i.coords)[:-1]) for i in offset_poly.interiors]
+        for wall_name, wall_points in walls:
             pass_number += 1
-            gcode.append(f"(Contour pass {pass_number} - final outer perimeter)")
-            gcode.append(f"G1 X{exterior_coords[0][0]:.4f} Y{exterior_coords[0][1]:.4f} F{self.feed_rate}")
-            for point in exterior_coords[1:]:
-                gcode.append(f"G1 X{point[0]:.4f} Y{point[1]:.4f} F{self.feed_rate}")
-            gcode.append(f"G1 X{exterior_coords[0][0]:.4f} Y{exterior_coords[0][1]:.4f} F{self.feed_rate}")
-
-            # Spring pass: re-trace the exterior at zero stepover to relieve
-            # tool deflection.
+            gcode.append(f"(Contour pass {pass_number} - {wall_name})")
+            cur_pos = self._link_and_cut_ring(gcode, wall_points, cur_pos, offset_poly,
+                                              ramp_start_height, final_cut_z, link_tol)
             gcode.append(f"(Spring pass - compensate for tool deflection)")
-            for point in exterior_coords[1:]:
+            spring = self._reorder_closed_ring(wall_points, cur_pos)
+            for point in spring[1:] + spring[:1]:
                 gcode.append(f"G1 X{point[0]:.4f} Y{point[1]:.4f} F{self.feed_rate}")
-            gcode.append(f"G1 X{exterior_coords[0][0]:.4f} Y{exterior_coords[0][1]:.4f} F{self.feed_rate}")
-
-        # Also trace interior boundaries of the tool-compensated ring
-        if hasattr(offset_poly, 'interiors'):
-            for interior in offset_poly.interiors:
-                interior_coords = list(interior.coords)[:-1]
-                if len(interior_coords) >= 3:
-                    pass_number += 1
-                    gcode.append(f"(Contour pass {pass_number} - inner boundary)")
-                    gcode.append(f"G1 X{interior_coords[0][0]:.4f} Y{interior_coords[0][1]:.4f} F{self.feed_rate}")
-                    for point in interior_coords[1:]:
-                        gcode.append(f"G1 X{point[0]:.4f} Y{point[1]:.4f} F{self.feed_rate}")
-                    gcode.append(f"G1 X{interior_coords[0][0]:.4f} Y{interior_coords[0][1]:.4f} F{self.feed_rate}")
-
-                    # Spring pass on this interior boundary.
-                    gcode.append(f"(Spring pass - compensate for tool deflection)")
-                    for point in interior_coords[1:]:
-                        gcode.append(f"G1 X{point[0]:.4f} Y{point[1]:.4f} F{self.feed_rate}")
-                    gcode.append(f"G1 X{interior_coords[0][0]:.4f} Y{interior_coords[0][1]:.4f} F{self.feed_rate}")
 
         # Retract
         gcode.append(f"G0 Z{self.retract_height:.4f}  ; Retract")
@@ -4196,6 +4249,49 @@ class FRCPostProcessor:
         self._planned_tabs = (zone_width - self.tool_diameter, tab_z)
         return tab_z, [(c - half_w, c + half_w) for c in centers]
 
+    def _emit_zigzag_ramp(self, gcode: List[str], ring: List[Tuple[float, float]],
+                          vertex_distances: List[float], start_dist: float, room: float,
+                          z_from: float, z_to: float) -> None:
+        """Ramp from z_from down to z_to by running out and back along a closed contour,
+        ending where it started. Assumes the tool is at start_dist on the contour.
+
+        Args:
+            ring: contour vertices, without the closing duplicate
+            vertex_distances: distance to each vertex, plus the full length at the end
+            start_dist: where on the contour the ramp starts (may be more than one lap)
+            room: how far the tool may run, negative to run backward. A short run takes more
+                trips to keep the ramp angle.
+        """
+        total = vertex_distances[-1]
+        ramp_len = (z_from - z_to) / math.tan(math.radians(self.ramp_angle))
+        reach = min(abs(room), ramp_len / 2, total / 2)
+        if reach < 1e-4:
+            gcode.append(f"G1 Z{z_to:.4f} F{self.plunge_rate}  ; No room to ramp")
+            return
+        trips = min(max(1, int(math.ceil(ramp_len / (2 * reach) - 1e-9))), 100)
+        direction = 1 if room > 0 else -1
+
+        def point_at(dist):
+            dist %= total
+            i = min(bisect.bisect_right(vertex_distances, dist) - 1, len(ring) - 1)
+            a, b = ring[i], ring[(i + 1) % len(ring)]
+            seg = vertex_distances[i + 1] - vertex_distances[i]
+            t = (dist - vertex_distances[i]) / seg if seg > 0 else 0.0
+            return a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])
+
+        # Stops along the run: every vertex passed, then the far end
+        stops = sorted(d for d in ((direction * (v - start_dist)) % total for v in vertex_distances[:-1])
+                       if 1e-6 < d < reach - 1e-6) + [reach]
+        one_trip = stops + stops[-2::-1] + [0.0]
+        traveled, prev = 0.0, 0.0
+        for _ in range(trips):
+            for stop in one_trip:
+                traveled += abs(stop - prev)
+                prev = stop
+                x, y = point_at(start_dist + direction * stop)
+                z = z_from - (z_from - z_to) * min(1.0, traveled / (2 * reach * trips))
+                gcode.append(f"G1 X{x:.4f} Y{y:.4f} Z{z:.4f} F{self.ramp_feed_rate}  ; Zigzag ramp")
+
     def _generate_contour_gcode(self,
                                contour_points: List[Tuple[float, float]],
                                contour_type: str,
@@ -4269,6 +4365,11 @@ class FRCPostProcessor:
 
         # Calculate total contour length
         contour_length = sum(segment_lengths)
+
+        # Distance from the start to each vertex, ending back at the start
+        vertex_distances = [0.0]
+        for length in segment_lengths:
+            vertex_distances.append(vertex_distances[-1] + length)
 
         # Will store tab positions for final removal pass (only populated on final pass)
         all_tab_positions = []
@@ -4376,31 +4477,15 @@ class FRCPostProcessor:
                     remaining_depth = current_z - pass_cut_depth
 
                     if remaining_depth > 0.001:  # Only if significant depth remains
-                        # Use small helical loop instead of straight plunge
-                        helix_radius = self.tool_radius * self.helix_radius_multiplier  # Helix radius from material preset
-                        helix_center_x = current_pos[0]
-                        helix_center_y = current_pos[1]
-
-                        # Calculate number of helical loops needed
-                        circumference = 2 * math.pi * helix_radius
-                        depth_per_loop = circumference * math.tan(math.radians(self.ramp_angle))
-                        num_loops = max(1, int(math.ceil(remaining_depth / depth_per_loop)))
-                        depth_per_loop_actual = remaining_depth / num_loops
-
-                        gcode.append(f"(Perimeter too short - using helical finish: {num_loops} loops at {self.ramp_angle} deg)")
-
-                        # Move to edge of helix radius
-                        start_x = helix_center_x + helix_radius
-                        start_y = helix_center_y
-                        gcode.append(f"G1 X{start_x:.4f} Y{start_y:.4f} F{self.feed_rate}  ; Move to helix start")
-
-                        # Perform helical loops
-                        for loop_num in range(num_loops):
-                            target_z = current_z - (loop_num + 1) * depth_per_loop_actual
-                            gcode.append(f"G3 X{start_x:.4f} Y{start_y:.4f} I{-helix_radius:.4f} J0 Z{target_z:.4f} F{self.ramp_feed_rate}  ; Helical loop {loop_num + 1}/{num_loops} CCW for climb milling")
-
-                        # Return to perimeter path
-                        gcode.append(f"G1 X{helix_center_x:.4f} Y{helix_center_y:.4f} F{self.feed_rate}  ; Return to perimeter")
+                        # Zigzag down inside the kerf. Backward from the start, because the
+                        # tabs sit just ahead of it. A helix here would cut into the part.
+                        gcode.append(f"(Contour too short for one ramp: zigzag down at {self.ramp_angle} deg)")
+                        room = contour_length
+                        if tab_zones:
+                            room = contour_length + current_ramp_dist - max(end for _, end in tab_zones)
+                        self._emit_zigzag_ramp(gcode, offset_points, vertex_distances,
+                                               current_ramp_dist, -max(room, 0.0),
+                                               current_z, pass_cut_depth)
 
             gcode.append("")
 
@@ -4426,6 +4511,16 @@ class FRCPostProcessor:
             lap_points = ([ramp_end] + offset_points[next_vertex:]
                           + offset_points[:next_vertex] + [ramp_end])
 
+            lap_end_dist = current_ramp_dist + contour_length
+
+            def ramp_down_after_tab(tab_end_dist):
+                """Return to cut depth after a tab by zigzagging in the kerf ahead of it,
+                so the tool never plunges and the tab keeps its planned size."""
+                room = min([start for start, _ in tab_zones if start > tab_end_dist - 1e-9]
+                           + [lap_end_dist]) - tab_end_dist
+                self._emit_zigzag_ramp(gcode, offset_points, vertex_distances, tab_end_dist,
+                                       room, current_z, pass_cut_depth)
+
             # Helper function to process a segment with tab checking
             def process_segment(p1, p2, seg_start_dist, seg_length):
                 nonlocal current_z, tab_waypoints_by_idx
@@ -4449,7 +4544,7 @@ class FRCPostProcessor:
                 if not intersecting_tabs:
                     # No tabs in this segment - ensure we're at cut depth, then cut normally
                     if current_z != pass_cut_depth:
-                        gcode.append(f"G1 Z{pass_cut_depth:.4f} F{self.plunge_rate}")
+                        ramp_down_after_tab(seg_start_dist)
                         current_z = pass_cut_depth
                     gcode.append(f"G1 X{p2[0]:.4f} Y{p2[1]:.4f} F{self.feed_rate}")
                     return
@@ -4512,7 +4607,7 @@ class FRCPostProcessor:
                     else:
                         # Lower Z only if not already at cut depth
                         if current_z != pass_cut_depth:
-                            gcode.append(f"G1 Z{pass_cut_depth:.4f} F{self.plunge_rate}  ; Tab end")
+                            ramp_down_after_tab(sub_start)
                             current_z = pass_cut_depth
 
                         # Normal cutting move (at cut depth)
@@ -5088,6 +5183,7 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._path_blending_gcode())
         gcode.extend(self._tool_change_gcode())
         raise_z = self._raise_z_gcode()
         gcode.extend(raise_z)
@@ -5301,6 +5397,7 @@ class FRCPostProcessor:
         gcode.append('( === INITIALIZATION === )')
         gcode.extend(self._modal_setup_gcode())
         gcode.append('G20  ; Inches')
+        gcode.extend(self._path_blending_gcode())
         gcode.extend(self._tool_change_gcode())
         raise_z = self._raise_z_gcode()
         gcode.extend(raise_z)
