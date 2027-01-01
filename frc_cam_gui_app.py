@@ -1058,9 +1058,7 @@ def process_file():
         # Get the team config that applies to this request (upload-supplied, Onshape, or
         # defaults), bound to the selected machine so its full settings apply.
         team_config = _active_team_config(machine_id)
-        if not is_aluminum_tube:
-            team_config = team_config.with_job_switches(
-                json.loads(request.form.get('switches') or '{}'))
+        team_config = team_config.with_job_switches(json.loads(request.form.get('switches') or '{}'))
         try:
             tool_diameter, tool_number = resolve_tool(
                 team_config, machine_id, request.form.get('tool_number'), tool_diameter)
@@ -1261,7 +1259,7 @@ def process_job():
       - file_0, file_1, ... : one DXF per distinct part
       - job : JSON {material, tool_diameter, thickness, tab_spacing, machine_id,
                     stock:{width,height}, name,
-                    switches:{tabs,remove_tabs,screw_pause} (optional, this job only),
+                    switches:{tabs,remove_tabs,screw_pause,parking} (optional, this job only),
                     parts:[{file_index, name, place_x, place_y, rotation}]}
       - timestamp : client-local timestamp string
 

@@ -461,11 +461,13 @@ class TeamConfig:
         return bound
 
     # Settings the operator may change for one program, and the config value behind each.
-    # Short on purpose: limits and safe moves must never be added here.
+    # Short on purpose: limits and safe moves must never be added here. Parking is only the
+    # trip to the park spot: the full Z raise before moving XY stays on either way.
     JOB_SWITCHES = {
         'tabs': ('machining', 'tabs', 'enabled'),
         'remove_tabs': ('machining', 'tabs', 'remove_tabs'),
         'screw_pause': ('machining', 'fixturing', 'pause_before_perimeter'),
+        'parking': ('machine', 'park_position'),  # on if there is a usable position
     }
 
     def with_job_switches(self, switches: Optional[Dict[str, bool]]) -> 'TeamConfig':
@@ -487,11 +489,16 @@ class TeamConfig:
     def _switch(self, key: str) -> bool:
         if key in self._job_switches:
             return self._job_switches[key]
+        return self._configured_switch(key)
+
+    def _configured_switch(self, key: str) -> bool:
+        if key == 'parking':
+            return self.configured_park_position is not None
         return self._get(*self.JOB_SWITCHES[key])
 
     def switch_changed(self, key: str) -> bool:
         """Whether this job's switch differs from what the config says."""
-        return bool(self._switch(key)) != bool(self._get(*self.JOB_SWITCHES[key]))
+        return bool(self._switch(key)) != bool(self._configured_switch(key))
 
     def get_machine_config(self, machine_id: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -564,6 +571,12 @@ class TeamConfig:
 
     @property
     def park_position(self):
+        """The park position this job uses: the configured one, or None if the config has
+        none or the operator switched parking off for this job."""
+        return self.configured_park_position if self._switch('parking') else None
+
+    @property
+    def configured_park_position(self):
         """Optional machine-coordinate park as (x, y, z), or None if not configured.
 
         Only when this is set does the post-processor emit the G53 machine-coordinate

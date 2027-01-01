@@ -1418,6 +1418,7 @@
     fd.append('cut_to_length', state.cutToLength ? '1' : '0');
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
+    fd.append('switches', JSON.stringify(state.switches));
     return postProgram('/process', fd, 'tube', processError);
   }
 

@@ -605,6 +605,9 @@ class FRCPostProcessor:
         else:
             add('Parking', 'OFF, the spindle stays over the work at pauses and at the end')
 
+        if self.config.configured_park_position:
+            add_switch('parking', 'Park at pauses and at the end', 'parking')
+
         add('Coolant', f'{self.machine_coolant}, ON' if self._coolant_on_gcode() else 'OFF')
 
         if self.config.is_default:
@@ -1949,8 +1952,10 @@ class FRCPostProcessor:
         shows the controller is a full one: a park_position (which is G53 itself, and says
         which Z is safe) or a tool from the tool library (T/M6/G43, which GRBL rejects).
         Without a park Z, machine Z0 is the top of travel, as on Tormach PathPilot."""
-        if self.park_position:
-            return self.park_position[2]
+        # Even with parking switched off for this job: the last program may have ended parked,
+        # so this one can still start over the park spot.
+        if self.config.configured_park_position:
+            return self.config.configured_park_position[2]
         return 0.0 if self.tool_number else None
 
     def _raise_z_gcode(self) -> List[str]:

@@ -196,6 +196,28 @@ class TestKeySettings(unittest.TestCase):
         tube = self._process(CONFIG, material='aluminum_tube', thickness='0.125', tube_height='1.0')
         self.assertEqual(offered(tube), {})
 
+    def test_parking_switch(self):
+        parked = self._config(machine={'park_position': {'x': 1.5, 'y': 52.5, 'z': 0}})
+        move = 'G53 G0 X1.5 Y52.5'
+        tube = dict(material='aluminum_tube', thickness='0.125', tube_height='1.0')
+        for name, run in (('plate', lambda sw: self._process(parked, switches=json.dumps(sw))),
+                          ('tube', lambda sw: self._process(parked, switches=json.dumps(sw), **tube)),
+                          ('job', lambda sw: self._job(parked, [4.0, 4.0], switches=sw))):
+            with self.subTest(name):
+                s = run({})
+                self.assertEqual(self.body['gcode'].count(move), 2)  # the pause and the end
+                self.assertEqual([w['key'] for w in s['Parking']['switches']], ['parking'])
+                raises = self.body['gcode'].count('Raise Z fully')
+                s = run({'parking': False})
+                self.assertNotIn(move, self.body['gcode'])
+                self.assertEqual(self.body['gcode'].count('Raise Z fully'), raises)
+                self.assertTrue(s['Parking']['value'].startswith('OFF'))
+                self.assertIn('CHANGED for this job only: parking', s['Settings from']['value'])
+        # Without a position in the config there is nowhere to park.
+        s = self._process(CONFIG, switches='{"parking": true}')
+        self.assertNotIn('G53', self.body['gcode'])
+        self.assertNotIn('switches', s['Parking'])
+
     def test_only_known_switches_are_accepted(self):
         self._session(CONFIG)
         for bad in ('{"park_position": true}', '{"tabs": "off"}', '{"tabs": 0}', '[1]', 'x'):
