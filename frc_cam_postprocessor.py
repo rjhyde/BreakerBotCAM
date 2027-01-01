@@ -518,6 +518,21 @@ class FRCPostProcessor:
             return f'{text}, then CUT OFF at the end. {fixtured} after that', False
         return f'{text}, left in place at the end', not missing
 
+    def _describe_unheld_parts(self, perimeter_tabs: List[Optional[Tuple[float, float]]]) -> Optional[str]:
+        """Warn when nothing in the program holds a part: no tabs, and no stop for screws."""
+        if not perimeter_tabs or self.pause_before_perimeter:
+            return None
+        total = len(perimeter_tabs)
+        loose = sum(1 for tabs in perimeter_tabs if not tabs)
+        fix = 'Clamp or screw down every part before you press Cycle Start'
+        if loose:
+            what = 'THE PART' if total == 1 else 'THE PARTS' if loose == total else f'{loose} OF {total} PARTS'
+            return f'NOTHING HOLDS {what} during the outside cut, no tabs and no screw pause. {fix}'
+        if self.config.remove_tabs:
+            what = 'THE PART' if total == 1 else 'THE PARTS'
+            return f'NOTHING HOLDS {what} once the tabs are cut off, no screw pause. {fix}'
+        return None
+
     def _add_key_settings(self, gcode: List[str],
                           perimeter_tabs: Optional[List[Optional[Tuple[float, float]]]] = None,
                           tube_height: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -531,9 +546,23 @@ class FRCPostProcessor:
         """
         unit = '"' if self.units == 'inch' else ' mm'
         settings = []
+        changed = []  # switches the operator set differently from the config
 
         def add(label, value, alert=False):
             settings.append({'label': label, 'value': value, 'alert': alert})
+
+        def add_switch(key, label, name):
+            """Let the app offer a switch on the row just added (see with_job_switches)."""
+            is_changed = self.config.switch_changed(key)
+            settings[-1].setdefault('switches', []).append(
+                {'key': key, 'label': label, 'on': bool(self.config._switch(key)),
+                 'changed': is_changed})
+            if is_changed:
+                changed.append(name)
+
+        unheld = self._describe_unheld_parts(perimeter_tabs or [])
+        if unheld:
+            settings.append({'label': 'WARNING', 'value': unheld, 'alert': True, 'danger': True})
 
         lowest = lowest_programmed_z(gcode)
         if lowest is not None:
@@ -554,11 +583,21 @@ class FRCPostProcessor:
             add('Pause', f'{stops} for you to flip the tube')
         else:
             tabs, holds = self._describe_tabs(perimeter_tabs or [])
+            # Tabs also hold the middle of large holes and pockets that are only outlined.
+            cutouts = sum(1 for line in gcode if line.startswith('(WARNING: Interior pocket contour'))
+            if perimeter_tabs and cutouts and not self.tabs_enabled:
+                tabs += f", and the middle of {cutouts} large cutout{'' if cutouts == 1 else 's'} comes loose"
             add('Tabs', tabs, alert=not holds)
+            if perimeter_tabs:
+                add_switch('tabs', 'Use tabs', 'tabs')
+                if self.tabs_enabled:
+                    add_switch('remove_tabs', 'Cut the tabs off at the end', 'tab removal')
             if pauses:
                 add('Screw pause', f'ON, {stops} for you to add screws')
             else:
                 add('Screw pause', 'OFF, the program does not stop for you to add screws', alert=not holds)
+            if perimeter_tabs:
+                add_switch('screw_pause', 'Stop for screws before the outside cut', 'screw pause')
 
         if self.park_position:
             x, y, _ = self.park_position
@@ -566,12 +605,18 @@ class FRCPostProcessor:
         else:
             add('Parking', 'OFF, the spindle stays over the work at pauses and at the end')
 
+        if self.config.configured_park_position:
+            add_switch('parking', 'Park at pauses and at the end', 'parking')
+
         add('Coolant', f'{self.machine_coolant}, ON' if self._coolant_on_gcode() else 'OFF')
 
         if self.config.is_default:
-            add('Settings from', "DEFAULTS, no team config is loaded", alert=True)
+            source = 'DEFAULTS, no team config is loaded'
         else:
-            add('Settings from', f'{self.team_name} config, Team {self.team_number}, {self.machine_name}')
+            source = f'{self.team_name} config, Team {self.team_number}, {self.machine_name}'
+        if changed:
+            source += f". CHANGED for this job only: {', '.join(changed)}"
+        add('Settings from', source, alert=self.config.is_default or bool(changed))
 
         # Before the first blank line, i.e. right under the title block.
         at = next(i for i, line in enumerate(gcode) if line in ('', '( )'))
@@ -1907,8 +1952,10 @@ class FRCPostProcessor:
         shows the controller is a full one: a park_position (which is G53 itself, and says
         which Z is safe) or a tool from the tool library (T/M6/G43, which GRBL rejects).
         Without a park Z, machine Z0 is the top of travel, as on Tormach PathPilot."""
-        if self.park_position:
-            return self.park_position[2]
+        # Even with parking switched off for this job: the last program may have ended parked,
+        # so this one can still start over the park spot.
+        if self.config.configured_park_position:
+            return self.config.configured_park_position[2]
         return 0.0 if self.tool_number else None
 
     def _raise_z_gcode(self) -> List[str]:

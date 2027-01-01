@@ -298,6 +298,9 @@ class TeamConfig:
         # park/coolant blocks were silently ignored.
         self._active_machine_id = machine_id
 
+        # Choices made in the app for one program only. See with_job_switches().
+        self._job_switches: Dict[str, bool] = {}
+
     def _normalize_to_v2(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Convert any config version to v2 structure internally.
@@ -457,6 +460,46 @@ class TeamConfig:
         bound._active_machine_id = machine_id
         return bound
 
+    # Settings the operator may change for one program, and the config value behind each.
+    # Short on purpose: limits and safe moves must never be added here. Parking is only the
+    # trip to the park spot: the full Z raise before moving XY stays on either way.
+    JOB_SWITCHES = {
+        'tabs': ('machining', 'tabs', 'enabled'),
+        'remove_tabs': ('machining', 'tabs', 'remove_tabs'),
+        'screw_pause': ('machining', 'fixturing', 'pause_before_perimeter'),
+        'parking': ('machine', 'park_position'),  # on if there is a usable position
+    }
+
+    def with_job_switches(self, switches: Optional[Dict[str, bool]]) -> 'TeamConfig':
+        """Return a copy of this config with some JOB_SWITCHES changed for one program.
+
+        The config data itself is shared and never modified. Raises ValueError for anything
+        but a known switch set to true or false.
+        """
+        switches = {} if switches is None else switches
+        if not isinstance(switches, dict):
+            raise ValueError('switches must be an object')
+        for key, on in switches.items():
+            if key not in self.JOB_SWITCHES or not isinstance(on, bool):
+                raise ValueError(f'unknown switch or value: {key}={on!r}')
+        bound = copy.copy(self)
+        bound._job_switches = dict(switches)
+        return bound
+
+    def _switch(self, key: str) -> bool:
+        if key in self._job_switches:
+            return self._job_switches[key]
+        return self._configured_switch(key)
+
+    def _configured_switch(self, key: str) -> bool:
+        if key == 'parking':
+            return self.configured_park_position is not None
+        return self._get(*self.JOB_SWITCHES[key])
+
+    def switch_changed(self, key: str) -> bool:
+        """Whether this job's switch differs from what the config says."""
+        return bool(self._switch(key)) != bool(self._configured_switch(key))
+
     def get_machine_config(self, machine_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Get config for a specific machine.
@@ -528,6 +571,12 @@ class TeamConfig:
 
     @property
     def park_position(self):
+        """The park position this job uses: the configured one, or None if the config has
+        none or the operator switched parking off for this job."""
+        return self.configured_park_position if self._switch('parking') else None
+
+    @property
+    def configured_park_position(self):
         """Optional machine-coordinate park as (x, y, z), or None if not configured.
 
         Only when this is set does the post-processor emit the G53 machine-coordinate
@@ -616,17 +665,17 @@ class TeamConfig:
     @property
     def tabs_enabled(self) -> bool:
         """Whether tabs are enabled for perimeter cutting"""
-        return self._get('machining', 'tabs', 'enabled')
+        return self._switch('tabs')
 
     @property
     def remove_tabs(self) -> bool:
         """Whether to automatically remove tabs at end of job"""
-        return self._get('machining', 'tabs', 'remove_tabs')
+        return self._switch('remove_tabs')
 
     @property
     def pause_before_perimeter(self) -> bool:
         """Whether to pause before cutting perimeter (for screw fixturing)"""
-        return self._get('machining', 'fixturing', 'pause_before_perimeter')
+        return self._switch('screw_pause')
 
     @property
     def hole_detection_tolerance(self) -> float:

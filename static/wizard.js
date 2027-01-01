@@ -43,7 +43,8 @@
     selectedIds: [],
     zoom: 1,
     saveAction: 'download',   // 'download' | 'drive' (final-step action)
-    lastResponse: null,
+    lastResponse: null,       // the program on screen; null while a new one is being made
+    switches: {},             // cut settings changed in the preview, for this program only
   };
   var partSeq = 0;
   var debugEvents = [];
@@ -394,6 +395,7 @@
       $('#btn-do').disabled = true;   // enabled once generation finishes
       setupFinalAction();
       resetPreview();
+      state.switches = {};            // every visit starts from the team config
       generate();                     // auto-generate on entry
     }
     // Keep Onshape in continuous face-selection mode only while on the Parts step.
@@ -1310,32 +1312,94 @@
     el.appendChild(document.createTextNode(' — ' + (CFG.configTeamName || 'Unknown')));
   }
 
+  var genSeq = 0;  // newest generate() call; replies to older ones are ignored
+
+  // Make the program. Resolves to true if it is on screen, false if it failed, and
+  // undefined if a newer call replaced this one.
   function generate() {
+    genSeq++;
+    state.lastResponse = null;   // the old program can't be saved from here on
+    setBusy(true);
     $('#preview-errors').textContent = '';
     $('#gen-status').textContent = 'Generating…';
 
-    if (state.mode === 'tubing') { generateTube(); }
-    else if (state.mode === '2.5d') { generateSingle(); }
-    else { generateJob(); }
+    if (state.mode === 'tubing') return generateTube();
+    if (state.mode === '2.5d') return generateSingle();
+    return generateJob();
   }
 
-  // Shared POST /process handler for the single-file paths (2.5D and tubing).
-  function submitToProcess(fd, label) {
+  // While busy, what's on screen is out of date: dim it and lock the switches and Save.
+  function setBusy(busy) {
+    $('#preview-result').classList.toggle('busy', busy);
+    lockSwitches(busy);
+    $('#btn-do').disabled = busy || !state.lastResponse;
+  }
+
+  function lockSwitches(locked) {
+    $all('#preview-settings-list input').forEach(function (i) { i.disabled = locked; });
+  }
+
+  function genFailed(msg) {
+    setBusy(false);
+    $('#preview-errors').textContent = msg;
+    $('#gen-status').textContent = '';
+    return false;
+  }
+
+  // Shared POST for every mode. errorText picks the message out of a failed reply.
+  function postProgram(url, fd, label, errorText) {
+    var seq = genSeq;
     dbg(label + ':req');
-    return fetch('/process', { method: 'POST', body: fd })
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-      .then(function (res) {
-        if (!res.ok || res.j.error) { $('#preview-errors').textContent = res.j.details || res.j.error || 'Generation failed'; $('#gen-status').textContent = ''; return; }
-        dbg(label + ':ok', { time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
+    return fetch(url, { method: 'POST', body: fd })
+      .then(function (r) {
+        if (r.status === 429) throw new Error('too many programs in one minute. Wait a minute, then try again.');
+        return r.json().then(function (j) { return { ok: r.ok, j: j }; });
       })
-      .catch(function (e) { $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+      .then(function (res) {
+        if (seq !== genSeq) return undefined;
+        if (!res.ok || !res.j.success) return genFailed(errorText(res.j));
+        dbg(label + ':ok', { time: res.j.cycle_time });
+        showResult(res.j);
+        return true;
+      }, function (e) {
+        if (seq !== genSeq) return undefined;
+        dbg(label + ':fail', String(e));
+        return genFailed('Request failed: ' + (e.message || e));
+      });
+  }
+
+  function processError(j) { return j.details || j.error || 'Generation failed'; }
+  function jobError(j) {
+    if (j.part_errors) return j.part_errors.map(function (e) { return '• ' + e.error; }).join('\n');
+    return j.error || j.details || 'Generation failed';
+  }
+
+  // A switch makes a whole new program, so the preview, the box and the file stay one
+  // thing. If that fails, go back to the program and switches from before.
+  function flipSwitch(key, on) {
+    var oldResponse = state.lastResponse, oldSwitches = state.switches;
+    state.switches = Object.assign({}, oldSwitches);
+    state.switches[key] = on;
+    generate().then(function (ok) {
+      if (ok === undefined) return;
+      if (!ok) {
+        var why = $('#preview-errors').textContent;
+        state.switches = oldSwitches;
+        showResult(oldResponse);
+        $('#preview-errors').textContent = 'The setting was not changed. ' + why;
+      }
+      // The list was rebuilt, so give keyboard users their place back.
+      var input = $('#preview-settings-list input[data-key="' + key + '"]');
+      if (input) input.focus({ preventScroll: true });
+      // The warning is at the top of the box, which may be scrolled out of view.
+      var warning = $('#preview-settings-list .danger');
+      if (warning) warning.scrollIntoView({ block: 'nearest' });
+    });
   }
 
   function generateTube() {
     var p = state.parts[0];
-    if (!p) { $('#preview-errors').textContent = 'Add a tube face first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
+    if (!p) return Promise.resolve(genFailed('Add a tube face first.'));
     var fd = new FormData();
     fd.append('file', p.file, p.name + '.dxf');
     // A second face (optional) machines a distinct pattern on the opposite side; with
@@ -1354,7 +1418,8 @@
     fd.append('cut_to_length', state.cutToLength ? '1' : '0');
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'tube');
+    fd.append('switches', JSON.stringify(state.switches));
+    return postProgram('/process', fd, 'tube', processError);
   }
 
   // Filename base for a multi-part job: the distinct part names joined with "_", capped
@@ -1385,7 +1450,7 @@
       tool_number: state.tool_number,
       thickness: state.thickness, tab_spacing: state.tab_spacing,
       stock: { width: bb.w, height: bb.h },
-      name: jobFilename(), parts: [],
+      name: jobFilename(), switches: state.switches, parts: [],
     };
     state.parts.forEach(function (p, i) {
       var pl = placement(p);
@@ -1398,21 +1463,12 @@
     });
     fd.append('job', JSON.stringify(job));
     fd.append('timestamp', timestamp());
-    dbg('process-job:req', { parts: job.parts.length });
-    return fetch('/process-job', { method: 'POST', body: fd })
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-      .then(function (res) {
-        if (!res.ok || !res.j.success) { showGenErrors(res.j); return; }
-        dbg('process-job:ok', { parts: (res.j.parts || []).length, time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
-      })
-      .catch(function (e) { dbg('process-job:fail', String(e)); $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+    return postProgram('/process-job', fd, 'process-job', jobError);
   }
 
   function generateSingle() {
     var p = state.parts[0];
-    if (!p) { $('#preview-errors').textContent = 'Add a part first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
+    if (!p) return Promise.resolve(genFailed('Add a part first.'));
     var fd = new FormData();
     fd.append('file', p.file, p.name + '.dxf');
     fd.append('material', state.material);
@@ -1426,16 +1482,8 @@
     fd.append('tab_spacing', state.tab_spacing);
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'process');
-  }
-
-  function showGenErrors(j) {
-    $('#gen-status').textContent = '';
-    if (j && j.part_errors) {
-      $('#preview-errors').textContent = j.part_errors.map(function (e) { return '• ' + e.error; }).join('\n');
-    } else {
-      $('#preview-errors').textContent = (j && (j.error || j.details)) || 'Generation failed';
-    }
+    fd.append('switches', JSON.stringify(state.switches));
+    return postProgram('/process', fd, 'process', processError);
   }
 
   function showNotes(resp) {
@@ -1456,13 +1504,28 @@
       var dt = document.createElement('dt'), dd = document.createElement('dd');
       dt.textContent = s.label;
       dd.textContent = s.value;
-      if (s.alert) dd.className = 'alert';
+      if (s.danger) dt.className = dd.className = 'danger';
+      else if (s.label === 'Max depth') dt.className = dd.className = 'main';
+      else if (s.alert) dd.className = 'alert';
+      (s.switches || []).forEach(function (sw) {
+        var label = document.createElement('label'), input = document.createElement('input');
+        label.className = 'switch';
+        input.type = 'checkbox';
+        input.checked = sw.on;
+        input.setAttribute('data-key', sw.key);
+        input.addEventListener('change', function () { flipSwitch(sw.key, this.checked); });
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(' ' + sw.label +
+          (sw.changed ? ' (changed, team config is ' + (sw.on ? 'off' : 'on') + ')' : '')));
+        dd.appendChild(label);
+      });
       list.appendChild(dt);
       list.appendChild(dd);
     });
   }
 
   function showResult(resp) {
+    state.lastResponse = resp;
     $('#gen-status').textContent = '';
     $('#preview-result').hidden = false;
     showNotes(resp);
@@ -1472,8 +1535,9 @@
     if (state.mode === 'tubing') { n = state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'); }
     else { n = resp.parts ? (resp.parts.length + ' part(s)') : '1 part'; }
     $('#preview-stats').textContent = [n, t].filter(Boolean).join(' · ');
-    $('#btn-do').disabled = false;   // gcode ready — enable the save/download action
-    show3DPreview(resp);
+    setBusy(false);   // gcode ready — enable the save/download action
+    try { show3DPreview(resp); }
+    catch (e) { $('#preview-errors').textContent = '3D preview failed: ' + e; }
     updateSummary();  // refresh the stock chip with the server-authoritative size
   }
 
@@ -1586,8 +1650,15 @@
 
   function driveUpload(token) {
     var status = $('#gen-status'), errs = $('#preview-errors'), btn = $('#btn-do');
+    // Signing in takes a while, and a switch may have replaced the program since.
+    if (!state.lastResponse || state.lastResponse.filename !== token) {
+      errs.textContent = 'The program changed, so the old one was not uploaded. Save it again.';
+      return;
+    }
     status.textContent = 'Uploading to Google Drive…';
     btn.disabled = true;
+    lockSwitches(true);
+    function unlock() { if (state.lastResponse) { btn.disabled = false; lockSwitches(false); } }
     // POST as JSON so require_auth returns 401 (not an HTML redirect) if still unauthed.
     fetch('/drive/upload/' + token, {
       method: 'POST', credentials: 'same-origin',
@@ -1595,11 +1666,11 @@
     })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
-        btn.disabled = false;
+        unlock();
         if (res.ok && res.j.success) { status.textContent = res.j.message || 'Saved to Google Drive.'; }
         else { errs.textContent = (res.j && res.j.message) || 'Drive upload failed.'; status.textContent = ''; }
       })
-      .catch(function (e) { btn.disabled = false; errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
+      .catch(function (e) { unlock(); errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
   }
 
   function bindFinalAction() {

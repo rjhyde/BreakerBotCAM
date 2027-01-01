@@ -115,7 +115,8 @@ above the 3D preview:
 ```
 
 The depth is read from the finished moves, not from the config. Tabs, screw pause, parking,
-coolant and which config was loaded follow (see `_add_key_settings`).
+coolant and which config was loaded follow (see `_add_key_settings`). If nothing in the program
+holds a part, a `WARNING` line comes first.
 
 ## Console Output
 

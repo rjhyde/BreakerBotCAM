@@ -190,11 +190,12 @@
                 <div id="gen-status" class="hint"></div>
                 <div id="preview-result" hidden>
                     <div id="preview-stats"></div>
-                    <!-- Read-only: what this program really does, for a check before cutting.
-                         The same lines are at the top of the G-code. -->
+                    <!-- What this program really does, for a check before cutting. The same lines
+                         are at the top of the G-code. A switch makes a new program. -->
                     <div id="preview-settings">
                         <h3>Check before cutting</h3>
                         <dl id="preview-settings-list"></dl>
+                        <p class="hint">Switches change this program only, not your team config.</p>
                     </div>
                     <div id="viewer-container">
                         <div class="empty-state" id="viewer-empty">G-code preview will appear here</div>

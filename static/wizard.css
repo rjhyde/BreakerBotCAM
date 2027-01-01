@@ -309,8 +309,13 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 #preview-settings dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
 #preview-settings dt { color: var(--muted); }
 #preview-settings dd { margin: 0; color: var(--ink); }
-#preview-settings dt:first-of-type, #preview-settings dd:first-of-type { font-size: 15px; font-weight: 700; color: var(--ink); }
+#preview-settings .main { font-size: 15px; font-weight: 700; color: var(--ink); }
 #preview-settings dd.alert { color: #d29922; }
+#preview-settings .danger { font-size: 15px; font-weight: 700; color: var(--danger); }
+#preview-settings .switch { display: block; margin: 3px 0; color: var(--ink); cursor: pointer; }
+#preview-settings .hint { margin: 8px 0 0; }
+/* A new program is being made, so everything here is out of date. */
+#preview-result.busy { opacity: 0.35; pointer-events: none; }
 
 .config-info { margin-top: 6px; }
 .config-status { margin: 0; font-size: 12px; color: var(--muted); }

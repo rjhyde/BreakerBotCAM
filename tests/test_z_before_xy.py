@@ -7,8 +7,10 @@ new program type or pause that gets the order wrong fails here."""
 
 import io
 import os
+import re
 import tempfile
 import unittest
+from unittest import mock
 
 from frc_cam_postprocessor import FRCPostProcessor, assemble_job_gcode
 from team_config import TeamConfig
@@ -17,15 +19,18 @@ from tests.test_tool_library import LIBRARY, _code_lines
 
 PARK = {'x': 1.5, 'y': 20.0, 'z': -0.25}
 
+SWITCHES = {}  # job switches for every program below; patched by tests
+
 
 def _cfg(park=None):
-    return TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+    config = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
         'name': 'M', 'tools': LIBRARY,
         'machine': {'park_position': park} if park else {},
         'machining': {'fixturing': {'pause_before_perimeter': True},
                       # Low enough that the big hole is contoured, which adds its own pause.
                       'pockets': {'contour_threshold': 20}},
     }}})
+    return config.with_job_switches(SWITCHES)
 
 
 def _pp(park=None, tool=1, layers=None, thickness=0.25, material='plywood', holes=((2, 2, 1.2),)):
@@ -125,6 +130,41 @@ class TestZBeforeXY(unittest.TestCase):
                 result = generate(PARK)
                 self.assertTrue(result.success, result.errors)
                 self._check(result.gcode, 'G53 G0 Z-0.2500', pauses)
+
+    def _check_leaves_park_before_lowering(self, gcode):
+        """Follow every move, starting parked as the last program left it. Returns the
+        number of times the program parks."""
+        parked, parks = True, 0
+        for line in _code_lines(gcode):
+            axes = set(re.findall(r'([XYZ])-?[\d.]', line))
+            if not axes:
+                continue
+            if 'G53' in line:
+                self.assertIn(axes, ({'Z'}, {'X', 'Y'}), line)
+                if 'Z' in axes:
+                    self.assertEqual(line, 'G53 G0 Z-0.2500')  # only ever fully up
+                else:
+                    parked, parks = True, parks + 1
+            elif parked:
+                self.assertEqual(axes, {'X', 'Y'}, f'over the park spot: {line}')
+                parked = False
+        self.assertTrue(parked == (parks > 0))
+        return parks
+
+    def test_never_lowers_z_over_the_park_spot(self):
+        """It can be right over the tool setter. Parking off must be just as safe, because
+        the program before this one may have parked."""
+        for tool in (1, None):
+            for parking in (True, False):
+                for name, (generate, pauses) in PROGRAMS.items():
+                    with self.subTest(name, tool=tool, parking=parking), \
+                            mock.patch.dict(SWITCHES, parking=parking), \
+                            mock.patch.object(_pp, '__defaults__', (None, tool) + _pp.__defaults__[2:]):
+                        result = generate(PARK)
+                        self.assertTrue(result.success, result.errors)
+                        self.assertEqual(' M6' in result.gcode, tool is not None)
+                        parks = self._check_leaves_park_before_lowering(result.gcode)
+                        self.assertEqual(parks, pauses + 1 if parking else 0)
 
     def test_no_tool_and_no_park_stays_portable(self):
         result = _pp(tool=None).generate_gcode('p', '2026-12-31 12:00')
