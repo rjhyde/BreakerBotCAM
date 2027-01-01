@@ -323,7 +323,6 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 #preview-settings dd.alert { color: #d29922; }
 #preview-settings .danger { font-size: 15px; font-weight: 700; color: var(--danger); }
 #preview-settings .switch { display: block; margin: 3px 0; color: var(--ink); cursor: pointer; }
-#preview-settings .hint { margin: 8px 0 0; }
 /* A new program is being made, so everything here is out of date. */
 #preview-result.busy { opacity: 0.35; pointer-events: none; }
 

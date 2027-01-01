@@ -554,11 +554,9 @@ class FRCPostProcessor:
 
         def add_switch(key, label, name):
             """Let the app offer a switch on the row just added (see with_job_switches)."""
-            is_changed = self.config.switch_changed(key)
             settings[-1].setdefault('switches', []).append(
-                {'key': key, 'label': label, 'on': bool(self.config._switch(key)),
-                 'changed': is_changed})
-            if is_changed:
+                {'key': key, 'label': label, 'on': bool(self.config._switch(key))})
+            if self.config.switch_changed(key):
                 changed.append(name)
 
         unheld = self._describe_unheld_parts(perimeter_tabs or [])
@@ -617,7 +615,9 @@ class FRCPostProcessor:
             source = f'{self.team_name} config, Team {self.team_number}, {self.machine_name}'
         if changed:
             source += f". CHANGED for this job only: {', '.join(changed)}"
-        add('Settings from', source, alert=self.config.is_default or bool(changed))
+        add('Settings from', source, alert=self.config.is_default)
+        # Kept in the file as a record. The app shows 'card' instead, and skips an empty one.
+        settings[-1]['card'] = 'DEFAULTS, no team config is loaded' if self.config.is_default else ''
 
         # Before the first blank line, i.e. right under the title block.
         at = next(i for i, line in enumerate(gcode) if line in ('', '( )'))
