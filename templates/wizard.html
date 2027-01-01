@@ -9,7 +9,9 @@
 <body data-source="{{ source }}">
     <div id="wizard">
         <header id="wiz-header">
-            <div class="brand">PenguinCAM</div>
+            <div class="brand">PenguinCAM
+                <span class="version" title="The version this server is running. Each G-code file names the version that made it.">Version {{ code_version }}</span>
+            </div>
             <!-- Loaded team configuration (so the user can confirm it resolved correctly,
                  even in the Onshape panel). Clickable when we know the config file URL. -->
             <div class="config-info">
