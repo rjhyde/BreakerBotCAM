@@ -147,6 +147,7 @@ class TestKeySettings(unittest.TestCase):
         s = self._process(None)
         self.assertIn('DEFAULTS', s['Settings from']['value'])
         self.assertTrue(s['Settings from']['alert'])
+        self.assertIn('DEFAULTS', s['Settings from']['card'])  # this one the app does show
 
     def test_tube(self):
         s = self._process(CONFIG, material='aluminum_tube', thickness='0.125',
@@ -187,12 +188,14 @@ class TestKeySettings(unittest.TestCase):
 
     def test_switches_offered(self):
         def offered(s):
-            return {w['key']: (w['on'], w['changed']) for row in s.values() for w in row.get('switches', [])}
+            return {w['key']: w['on'] for row in s.values() for w in row.get('switches', [])}
         self.assertEqual(offered(self._process(CONFIG)),
-                         {'tabs': (True, False), 'remove_tabs': (True, False), 'screw_pause': (True, False)})
-        # Setting a switch to what the config says already is not a change.
-        self.assertEqual(offered(self._process(CONFIG, switches='{"tabs": false, "screw_pause": true}')),
-                         {'tabs': (False, True), 'screw_pause': (True, False)})
+                         {'tabs': True, 'remove_tabs': True, 'screw_pause': True})
+        s = self._process(CONFIG, switches='{"tabs": false, "screw_pause": true}')
+        self.assertEqual(offered(s), {'tabs': False, 'screw_pause': True})
+        # The file records the change. Setting what the config says already is not one.
+        self.assertTrue(s['Settings from']['value'].endswith('CHANGED for this job only: tabs'))
+        self.assertEqual(s['Settings from']['card'], '')  # not shown in the app
         tube = self._process(CONFIG, material='aluminum_tube', thickness='0.125', tube_height='1.0')
         self.assertEqual(offered(tube), {})
 

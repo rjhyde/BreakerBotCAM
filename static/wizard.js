@@ -1538,9 +1538,10 @@
     if (!list) return;
     list.textContent = '';
     (resp.settings || []).forEach(function (s) {
+      if (s.card === '') return;   // only for the record in the .nc file
       var dt = document.createElement('dt'), dd = document.createElement('dd');
       dt.textContent = s.label;
-      dd.textContent = s.value;
+      dd.textContent = s.card || s.value;
       if (s.danger) dt.className = dd.className = 'danger';
       else if (s.label === 'Max depth') dt.className = dd.className = 'main';
       else if (s.alert) dd.className = 'alert';
@@ -1552,8 +1553,7 @@
         input.setAttribute('data-key', sw.key);
         input.addEventListener('change', function () { flipSwitch(sw.key, this.checked); });
         label.appendChild(input);
-        label.appendChild(document.createTextNode(' ' + sw.label +
-          (sw.changed ? ' (changed, team config is ' + (sw.on ? 'off' : 'on') + ')' : '')));
+        label.appendChild(document.createTextNode(' ' + sw.label));
         dd.appendChild(label);
       });
       list.appendChild(dt);
