@@ -15,6 +15,7 @@ import tempfile
 import shutil
 import traceback
 from pathlib import Path
+import hashlib
 import json
 import base64
 import secrets
@@ -203,6 +204,25 @@ else:
 app = Flask(__name__)
 app.jinja_env.globals['code_version'] = CODE_VERSION  # shown at the top of the wizard
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max file size
+
+
+@app.url_defaults
+def _static_file_version(endpoint, values):
+    """Put a hash of the file in every url_for('static') link, so the link changes when the
+    file does.
+
+    Cloudflare tells browsers to keep scripts and styles for hours. Without this, a browser
+    runs the old script with the new page after an update. CODE_VERSION won't do here: it
+    stays the same when someone changes a file without committing it.
+    """
+    if endpoint != 'static' or 'v' in values:
+        return
+    try:
+        content = Path(app.static_folder, values['filename']).read_bytes()
+    except OSError:
+        return  # no such file, so leave the link as it is
+    values['v'] = hashlib.sha256(content).hexdigest()[:12]
+
 
 # Disable Flask/Werkzeug request logging in production (Vercel)
 if os.environ.get('VERCEL'):
