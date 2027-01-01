@@ -154,15 +154,14 @@ class TestTabWidth(_TabCase):
                 m = re.match(r'G1 X(-?[\d.]+) Y(-?[\d.]+)', stripped)
                 if m:
                     pt = (float(m.group(1)), float(m.group(2)))
+                    if running is not None and '; Zigzag ramp' in line:
+                        spans.append(running)  # ramping back to depth: zone complete
+                        running = None
                     if running is not None and prev is not None:
                         running += math.dist(prev, pt)
                     prev = pt
-                elif stripped.startswith('G1 Z'):
-                    if '; Tab' in line and 'start' in line:
-                        running = 0.0          # lifted: start accumulating
-                    elif running is not None:
-                        spans.append(running)  # dropped back to depth: zone complete
-                        running = None
+                elif stripped.startswith('G1 Z') and '; Tab' in line and 'start' in line:
+                    running = 0.0              # lifted: start accumulating
             self.assertTrue(spans, "expected tab crossings in the pocket contour")
             for span in spans:
                 self.assertAlmostEqual(span, 0.06 + pp.tool_diameter, places=3)
