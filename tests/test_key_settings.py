@@ -121,7 +121,7 @@ class TestKeySettings(unittest.TestCase):
         self.assertFalse(s['Tabs']['alert'])
         self.assertTrue(s['Screw pause']['value'].startswith('OFF'))
         self.assertFalse(s['Screw pause']['alert'])  # the tabs hold the part
-        self.assertIn('ON, moves to machine X1.5 Y52.5', s['Parking']['value'])
+        self.assertIn('ON, moves to the safe location', s['Parking']['value'])
         self.assertEqual(s['Coolant']['value'], 'OFF')
 
         s = self._process(self._config(tabs={'enabled': False},

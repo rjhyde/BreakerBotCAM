@@ -599,8 +599,7 @@ class FRCPostProcessor:
                 add_switch('screw_pause', 'Stop for screws before the outside cut', 'screw pause')
 
         if self.park_position:
-            x, y, _ = self.park_position
-            add('Parking', f'ON, moves to machine X{x:g} Y{y:g} at pauses and at the end')
+            add('Parking', 'ON, moves to the safe location at pauses and at the end')
         else:
             add('Parking', 'OFF, the spindle stays over the work at pauses and at the end')
 
