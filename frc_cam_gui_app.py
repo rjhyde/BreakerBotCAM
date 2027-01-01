@@ -71,6 +71,8 @@ from frc_cam_postprocessor import (
     validate_job_layout,
 )
 
+from code_version import CODE_VERSION
+
 # Import team config management
 from team_config import TeamConfig, DEFAULT_TOOL_DIAMETER_IN
 from config_validation import validate_and_sanitize_config, ConfigValidationError
@@ -199,6 +201,7 @@ else:
     log("✅ File token manager initialized with auto-cleanup thread (1 hour expiry)")
 
 app = Flask(__name__)
+app.jinja_env.globals['code_version'] = CODE_VERSION  # shown at the top of the wizard
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max file size
 
 # Disable Flask/Werkzeug request logging in production (Vercel)
