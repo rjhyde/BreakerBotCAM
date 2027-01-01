@@ -253,6 +253,15 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 /* Advisory, not a failure - amber rather than red, and it must not read as an error. */
 .notes { color: #d29922; font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
 
+#thickness-notice {
+  padding: 8px 14px;
+  border-top: 2px solid #d29922;
+  background: rgba(210, 153, 34, 0.15);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#thickness-notice strong { font-size: 15px; }
+
 #wiz-nav {
   display: flex;
   justify-content: space-between;

@@ -2017,9 +2017,9 @@ def onshape_export_face():
         else:
             dxf_bytes = client.export_face_to_dxf(did, wid, eid, fid, body_id=bid, face_normal=face_normal,
                                                   version_id=vid, microversion_id=mvid)
-            # Seed the (still-editable) 2D thickness field from the part's designed stock
-            # height, reusing the same parallel-face depth discovery 2.5D uses. Best-effort:
-            # on any failure detected_thickness stays None and the UI keeps its default.
+            # Find the part's designed stock height so the UI can warn when it differs from
+            # the thickness on Setup, reusing the parallel-face depth discovery 2.5D uses.
+            # Best-effort: on any failure it stays None and the UI has nothing to compare.
             if face_normal and reference_origin is not None:
                 try:
                     detected_thickness = client.detect_stock_thickness(
@@ -2047,8 +2047,8 @@ def onshape_export_face():
         geo['name'] = name or 'Onshape part'
         geo['success'] = True
         geo['multilayer'] = multilayer
-        # Thickness discovered from the CAD part server-side: authoritative in 2.5D, and a
-        # seed for the editable field in 2D. Pass it back when we found one.
+        # Thickness discovered from the CAD part server-side: authoritative in 2.5D, and
+        # only compared with the Setup thickness otherwise. Pass it back when we found one.
         if detected_thickness:
             geo['thickness'] = detected_thickness
         geo['dxf'] = base64.b64encode(dxf_bytes).decode('ascii')
