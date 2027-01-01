@@ -39,7 +39,7 @@
     // The machine envelope is a read-only constraint; the parts' combined bounding box
     // is the stock (G54 origin = its lower-left).
     machine: { width: CFG.bed.width || 24, height: CFG.bed.height || 24, name: CFG.machineName || 'Machine' },
-    parts: [],            // {id,name,width,height,outline,holes,inner,file,cx,cy,rotation,flipped}
+    parts: [],            // {id,name,width,height,outline,holes,inner,file,cadThickness,cx,cy,rotation,flipped}
     selectedIds: [],
     zoom: 1,
     saveAction: 'download',   // 'download' | 'drive' (final-step action)
@@ -339,6 +339,49 @@
     });
   }
 
+  // The thickness the program is cut for. 2D and tubing always use the number on Setup.
+  // 2.5D hides that field and takes the part's thickness from CAD.
+  function jobThickness() {
+    var p = state.parts[0];
+    return (state.mode === '2.5d' && p && p.cadThickness) || state.thickness;
+  }
+
+  // CAD sizes carry float noise (0.5650003051), and 6mm stock is often typed as 0.236".
+  var THICKNESS_TOLERANCE = 0.001;
+
+  // Warn when a part's CAD thickness differs from Setup. The number on Setup is what gets
+  // cut, and it may still be the untouched default, so this stays above the navigation
+  // buttons on every step, through to saving the program.
+  function updateThicknessNotice() {
+    var box = $('#thickness-notice');
+    if (!box) return;
+    // CAD measures the whole section of a tube, so compare its height, not its wall.
+    var isTube = state.mode === 'tubing';
+    var entered = isTube ? state.tubeHeight : state.thickness;
+    var differ = state.mode === '2.5d' ? [] : state.parts.filter(function (p) {
+      return p.cadThickness && Math.abs(p.cadThickness - entered) > THICKNESS_TOLERANCE;
+    });
+    box.hidden = !differ.length;
+    box.textContent = '';
+    if (!differ.length) return;
+
+    var what = isTube ? 'Tube height' : 'Thickness';
+    var title = document.createElement('strong');
+    title.textContent = '\u26a0 ' + what + ' does not match CAD';
+    box.appendChild(title);
+    var lines = ['Using ' + (isTube ? state.tubeHeight_text : state.thickness_text) + ' from Setup.'];
+    differ.slice(0, 3).forEach(function (p) {
+      lines.push(p.name + ' is ' + (Math.round(p.cadThickness * 10000) / 10000) + '" in CAD.');
+    });
+    if (differ.length > 3) lines.push((differ.length - 3) + ' more also differ.');
+    lines.push('Measure your stock. If Setup is wrong, go back and change it.');
+    lines.forEach(function (text) {
+      var div = document.createElement('div');
+      div.textContent = text;
+      box.appendChild(div);
+    });
+  }
+
   /* ------------------------------------------------------------ step nav */
   // Number and show only the steps in the current (mode-dependent) sequence. Numbers
   // reflect sequence position, so they don't renumber as you advance or complete steps.
@@ -462,11 +505,11 @@
     applyToolLibrary((CFG.machines || {})[state.machine_id || CFG.currentMachineId], null);
     bindLengthField($('#f-thickness'),
       function () { return state.thickness_text; },
-      function (inches, text) { state.thickness = inches; state.thickness_text = text; });
+      function (inches, text) { state.thickness = inches; state.thickness_text = text; updateThicknessNotice(); });
     $('#f-material').addEventListener('change', function () { if (state.mode !== 'tubing') state.material = this.value; });
     bindLengthField($('#f-tube-height'),
       function () { return state.tubeHeight_text; },
-      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; });
+      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; updateThicknessNotice(); });
     $('#f-square-end').addEventListener('change', function () { state.squareEnd = this.checked; });
     $('#f-cut-to-length').addEventListener('change', function () { state.cutToLength = this.checked; });
     applyModeUI();
@@ -588,6 +631,7 @@
     var tf = $('#tube-fields'); if (tf) tf.hidden = !isTube;
     renderStepbar();
     updatePartsModeNote();
+    updateThicknessNotice();
   }
 
   function updatePartsModeNote() {
@@ -628,6 +672,7 @@
       li.querySelector('.remove').addEventListener('click', function () { removePart(p.id); });
       ul.appendChild(li);
     });
+    updateThicknessNotice();
     renderDebug();
   }
 
@@ -640,23 +685,15 @@
       alert('Tubing allows at most two faces (one per side). Remove a face first.');
       return;
     }
-    // Adopt the CAD-discovered stock thickness when the server found one.
-    //  - 2.5D: the field is hidden and thickness is authoritative (G-code re-derives it
-    //    from the DXF regardless); always adopt.
-    //  - 2D: seed the still-editable field from the first part's designed height so the
-    //    user starts from the real value and can change it. Only the first part seeds it,
-    //    so re-importing later parts won't clobber a value the user may have adjusted.
-    if (data.thickness && (state.mode === '2.5d' || state.parts.length === 0)) {
-      state.thickness = data.thickness;
-      state.thickness_text = (Math.round(data.thickness * 10000) / 10000) + '"';   // shown in inches
-      var tin = $('#f-thickness'); if (tin) tin.value = state.thickness_text;       // reflect in the editable 2D field
-    }
     var p = {
       id: ++partSeq,
       name: data.name || ('part ' + (partSeq)),
       width: data.width, height: data.height,
       outline: data.outline, holes: data.holes || [], inner: data.inner || [],
       file: file,
+      // The part's size in CAD, square to the picked face, or null if unknown. Never
+      // replaces what was entered on Setup; see updateThicknessNotice and jobThickness.
+      cadThickness: data.thickness || null,
       cx: 0, cy: 0, rotation: 0, flipped: false,
     };
     // Initial placement: bottom edge on Y=0, stacked to the right of existing parts.
@@ -1475,7 +1512,7 @@
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
     if (state.tool_number != null) fd.append('tool_number', state.tool_number);
-    fd.append('thickness', state.thickness);
+    fd.append('thickness', jobThickness());
     fd.append('origin_corner', 'bottom-left');
     fd.append('rotation', Math.round(p.rotation) % 360);
     fd.append('mirror', '0');  // 2.5D never mirrors (flip disabled in this mode)
@@ -1569,7 +1606,7 @@
       var bb = combinedBBox();
       W = (resp.stock && resp.stock.width) || (bb ? bb.w : state.machine.width);
       D = (resp.stock && resp.stock.height) || (bb ? bb.h : state.machine.height);
-      stockH = state.thickness;
+      stockH = jobThickness();
     }
     viewer.load(resp.gcode, {
       stockWidth: W, stockDepth: D,
